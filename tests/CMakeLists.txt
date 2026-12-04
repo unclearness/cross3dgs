@@ -34,6 +34,20 @@ if(MSVC)
 endif()
 add_test(NAME Cross3dgs.CpuDoubleOracle COMMAND cross_3dgs_cpu_oracle_test)
 
+add_executable(cross_3dgs_chunked_backward_test gpu/test_chunked_backward.cpp)
+target_link_libraries(cross_3dgs_chunked_backward_test PRIVATE cross3dgs)
+if(MSVC)
+    target_compile_options(cross_3dgs_chunked_backward_test PRIVATE /W4 /permissive- /utf-8)
+endif()
+add_test(NAME Cross3dgs.ChunkedRasterBackward COMMAND cross_3dgs_chunked_backward_test)
+
+add_executable(cross_3dgs_exact_tile_cull_test gpu/test_exact_tile_cull.cpp)
+target_link_libraries(cross_3dgs_exact_tile_cull_test PRIVATE cross3dgs)
+if(MSVC)
+    target_compile_options(cross_3dgs_exact_tile_cull_test PRIVATE /W4 /permissive- /utf-8)
+endif()
+add_test(NAME Cross3dgs.ExactTileCull COMMAND cross_3dgs_exact_tile_cull_test)
+
 add_executable(cross_3dgs_schedule_ledger_test
     cpu/test_schedule_ledger.cpp)
 target_link_libraries(cross_3dgs_schedule_ledger_test PRIVATE cross3dgs)

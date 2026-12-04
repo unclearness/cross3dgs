@@ -101,7 +101,13 @@ struct BackwardCandidate {
     const char* legacy;
 };
 
-constexpr std::array<BackwardCandidate, 8> kBackward = {{
+// pixel_stream_chunked entries are appended last, so every vendor order
+// ranks them below all existing gradient methods and the default policy never
+// selects them. They are used on request: --chunked-raster-backward, or a
+// speed mode's prefer_chunked_raster_backward, which moves a pixel-stream +
+// u32 CAS selection to its chunked tuple when the ledger accepts it
+// (docs/speedup.md).
+constexpr std::array<BackwardCandidate, 10> kBackward = {{
         {"tiled_8x8", "native_atomic", "8x8", "tiled_scatter"},
         {"tiled_8x8", "u32_cas", "8x8", "tiled_scatter"},
         {"pixel_stream_subgroup", "native_atomic", "none",
@@ -113,12 +119,15 @@ constexpr std::array<BackwardCandidate, 8> kBackward = {{
          "exact_pair_gather"},
         {"per_splat", "gaussian_major_fixed_reduce", "none",
          "per_splat_pair_reduce"},
+        {"pixel_stream_chunked", "native_atomic", "none",
+         "pixel_chunked_native"},
+        {"pixel_stream_chunked", "u32_cas", "none", "cas_scatter_chunked"},
 }};
 // The vendor-keyed variants of the gradient-method order.
 // AMD (0x1002) ranks kBackward entries in this order. Intel (0x8086) uses
 // kBackwardOrderIntel. Every other vendor uses the kBackward order itself.
 constexpr uint32_t kAmdVendorId = 0x1002;
-constexpr std::array<size_t, 8> kBackwardOrderAmd = {
+constexpr std::array<size_t, 10> kBackwardOrderAmd = {
         5,  // per_splat + u32_cas
         6,  // pair_partial + gaussian_major_fixed_reduce
         4,  // per_splat + native_atomic
@@ -127,12 +136,14 @@ constexpr std::array<size_t, 8> kBackwardOrderAmd = {
         2,  // pixel_stream_subgroup + native_atomic
         0,  // tiled_8x8 + native_atomic
         1,  // tiled_8x8 + u32_cas
+        8,  // pixel_stream_chunked + native_atomic (not adopted)
+        9,  // pixel_stream_chunked + u32_cas (not adopted)
 };
 // Intel (0x8086) order. The three native-atomic families go first in their
 // kBackward order, so every Intel device with float32 atomic add selects what
 // the common order selects.
 constexpr uint32_t kIntelVendorId = 0x8086;
-constexpr std::array<size_t, 8> kBackwardOrderIntel = {
+constexpr std::array<size_t, 10> kBackwardOrderIntel = {
         0,  // tiled_8x8 + native_atomic
         2,  // pixel_stream_subgroup + native_atomic
         4,  // per_splat + native_atomic
@@ -141,6 +152,8 @@ constexpr std::array<size_t, 8> kBackwardOrderIntel = {
         7,  // per_splat + gaussian_major_fixed_reduce
         5,  // per_splat + u32_cas
         1,  // tiled_8x8 + u32_cas
+        8,  // pixel_stream_chunked + native_atomic (not adopted)
+        9,  // pixel_stream_chunked + u32_cas (not adopted)
 };
 constexpr std::array<const char*, 2> kSubmission = {"batched_8",
                                                     "per_pass_fenced"};
@@ -259,6 +272,10 @@ ScheduleCandidateFields FieldsFromScheduleIR(const GaussianScheduleIR& ir) {
                               ? (ir.native_float_atomic_add
                                          ? "per_splat_native"
                                          : "per_splat_cas")
+                      : ir.backward_work_assignment == "pixel_stream_chunked"
+                              ? (ir.native_float_atomic_add
+                                         ? "pixel_chunked_native"
+                                         : "cas_scatter_chunked")
                       : ir.native_float_atomic_add ? "pixel_subgroup_native"
                                                    : "cas_scatter";
     fields.submission =
@@ -332,6 +349,31 @@ ScheduleCandidateLedger EnumerateScheduleCandidates(
                         caps_evidence);
             }
         }
+        if (record.fields.work_assignment == "pixel_stream_chunked") {
+            const uint32_t lanes = caps.min_subgroup_size != 0
+                    ? caps.min_subgroup_size
+                    : caps.subgroup_size;
+            const uint64_t shared_bytes = ChunkedBackwardSharedBytes(
+                    lanes, kChunkedBackwardDefaultChunk);
+            if (lanes >= kChunkedBackwardMinSubgroupSize &&
+                shared_bytes <= caps.max_shared_memory) {
+                AddPass(results, "HC-SUBGROUP-CHUNKED-01",
+                        "min subgroup " + std::to_string(lanes) +
+                                " >= 4 and chunk partials " +
+                                std::to_string(shared_bytes) +
+                                " bytes <= shared memory " +
+                                std::to_string(caps.max_shared_memory),
+                        caps_evidence);
+            } else {
+                AddFail(results, "HC-SUBGROUP-CHUNKED-01",
+                        "requires min subgroup >= 4 (have " +
+                                std::to_string(lanes) + ") and " +
+                                std::to_string(shared_bytes) +
+                                " bytes of shared memory (have " +
+                                std::to_string(caps.max_shared_memory) + ")",
+                        caps_evidence);
+            }
+        }
         if (is_native) {
             if (caps.float32_atomic_add) {
                 AddPass(results, "HC-ATOMIC-NATIVE-01",
@@ -349,11 +391,21 @@ ScheduleCandidateLedger EnumerateScheduleCandidates(
                     record.fields.global_merge == "u32_cas";
             if (caps.vendor_id == kQualcommVendorId &&
                 !is_per_splat_cas) {
+                const bool is_chunked =
+                        record.fields.work_assignment ==
+                        "pixel_stream_chunked";
                 AddFail(results, "HC-ATOMIC-SCATTER-QCOM-01",
-                        "native, tiled, and pixel/subgroup scatter remain "
-                        "implementation-tested unreliable on Qualcomm "
-                        "0x5143",
-                        "failure_witness:adreno_scatter_backward");
+                        is_chunked
+                                ? "chunked pixel-stream scatter fails "
+                                  "update conformance (about half of each "
+                                  "gradient lost) on Qualcomm 0x5143"
+                                : "native, tiled, and pixel/subgroup scatter "
+                                  "remain implementation-tested unreliable "
+                                  "on Qualcomm 0x5143",
+                        is_chunked
+                                ? "failure_witness:adreno_chunked_scatter_"
+                                  "conformance"
+                                : "failure_witness:adreno_scatter_backward");
             } else {
                 AddPass(results, "HC-ATOMIC-SCATTER-QCOM-01",
                         is_per_splat_cas &&
@@ -536,7 +588,7 @@ ScheduleCandidateLedger EnumerateScheduleCandidates(
     // projection fused > split, dispatch indirect > direct.
     // AMD and Intel replace only the gradient-method order
     // (kBackwardOrderAmd, kBackwardOrderIntel).
-    const std::array<size_t, 8>* vendor_backward_order =
+    const std::array<size_t, 10>* vendor_backward_order =
             caps.vendor_id == kAmdVendorId     ? &kBackwardOrderAmd
             : caps.vendor_id == kIntelVendorId ? &kBackwardOrderIntel
                                                : nullptr;
@@ -636,14 +688,28 @@ std::string ScheduleConstraintCatalogJson() {
           "none_required_capability_gate",
           "libs/cross3dgs/src/gaussian_forward.cpp "
           "use_native_float_atomic_add");
+    entry("HC-SUBGROUP-CHUNKED-01", "HC-SUBGROUP",
+          "work_assignment == pixel_stream_chunked requires a minimum "
+          "subgroup width >= 4 and min(32, 128/width)*16*9*4 + 16*48 + 4 "
+          "bytes of shared memory",
+          "capability dump (min_subgroup_size or subgroup_size, "
+          "max_shared_memory)",
+          "chunked pixel-stream backward with narrower subgroups or less "
+          "shared memory",
+          "pixel_stream_subgroup", "none_required_capability_gate",
+          "libs/cross3dgs/src/gaussian/backward_passes.cpp "
+          "chunk_max_subgroups");
     entry("HC-ATOMIC-SCATTER-QCOM-01", "HC-ATOMIC",
-          "on vendor_id 0x5143, native atomic and tiled or pixel/subgroup "
-          "u32-CAS scatter are rejected; per-splat u32 CAS is admitted for "
-          "the current implementation",
-          "vendor id + retained pixel-scatter failure boundary + per-splat "
+          "on vendor_id 0x5143, native atomic and tiled, pixel/subgroup or "
+          "chunked pixel-stream u32-CAS scatter are rejected; per-splat u32 "
+          "CAS is admitted for the current implementation",
+          "vendor id + retained pixel-scatter failure boundary + chunked "
+          "pixel-stream update-conformance failure (Adreno740) + per-splat "
           "CAS completion and update-conformance evidence",
-          "native, pixel/subgroup, or tiled scatter on Qualcomm Adreno",
-          "exact_pair_gather", "adreno_scatter_backward",
+          "native, pixel/subgroup, chunked pixel-stream, or tiled scatter on "
+          "Qualcomm Adreno",
+          "exact_pair_gather",
+          "adreno_scatter_backward, adreno_chunked_scatter_conformance",
           "android/app/src/main/cpp/jni_bridge.cpp atomic_free_exact");
     entry("HC-SUBMISSION-BATCHED-QCOM-01", "HC-SUBMISSION",
           "submission == batched_8 requires vendor_id != 0x5143",
@@ -754,7 +820,12 @@ std::string SchedulePolicyJson() {
             "\"pixel_stream_subgroup+u32_cas\", "
             "\"per_splat+native_atomic\", \"per_splat+u32_cas\", "
             "\"pair_partial+gaussian_major_fixed_reduce\", "
-            "\"per_splat+gaussian_major_fixed_reduce\"],\n"
+            "\"per_splat+gaussian_major_fixed_reduce\", "
+            "\"pixel_stream_chunked+native_atomic\", "
+            "\"pixel_stream_chunked+u32_cas\"],\n"
+         << "    \"backward_candidate_chunked_note\": \"pixel_stream_chunked "
+            "is an evaluated alternative ranked last in every order until "
+            "re-benchmark evidence admits it\",\n"
          << "    \"backward_candidate_vendor_0x1002\": ["
             "\"per_splat+u32_cas\", "
             "\"pair_partial+gaussian_major_fixed_reduce\", "
@@ -762,7 +833,9 @@ std::string SchedulePolicyJson() {
             "\"per_splat+gaussian_major_fixed_reduce\", "
             "\"pixel_stream_subgroup+u32_cas\", "
             "\"pixel_stream_subgroup+native_atomic\", "
-            "\"tiled_8x8+native_atomic\", \"tiled_8x8+u32_cas\"],\n"
+            "\"tiled_8x8+native_atomic\", \"tiled_8x8+u32_cas\", "
+            "\"pixel_stream_chunked+native_atomic\", "
+            "\"pixel_stream_chunked+u32_cas\"],\n"
          << "    \"backward_candidate_vendor_0x1002_source\": \"one-time "
             "offline screen on the RX 9070 XT development configuration at "
             "the trained one-million-Gaussian state\",\n"
@@ -773,7 +846,9 @@ std::string SchedulePolicyJson() {
             "\"pixel_stream_subgroup+u32_cas\", "
             "\"pair_partial+gaussian_major_fixed_reduce\", "
             "\"per_splat+gaussian_major_fixed_reduce\", "
-            "\"per_splat+u32_cas\", \"tiled_8x8+u32_cas\"],\n"
+            "\"per_splat+u32_cas\", \"tiled_8x8+u32_cas\", "
+            "\"pixel_stream_chunked+native_atomic\", "
+            "\"pixel_stream_chunked+u32_cas\"],\n"
          << "    \"backward_candidate_vendor_0x8086_source\": \"one-time "
             "offline screen on the UHD Graphics 730 development configuration "
             "at the trained one-million-Gaussian state; the three "
@@ -793,10 +868,11 @@ std::string SchedulePolicyJson() {
 std::string ScheduleCandidateSchemaJson() {
     std::ostringstream json;
     json << "{\n"
-         << "  \"schema_id\": \"cross3dgs-schedule-candidate-v2\",\n"
+         << "  \"schema_id\": \"cross3dgs-schedule-candidate-v3\",\n"
          << "  \"candidate_fields\": {\n"
          << "    \"work_assignment\": [\"pixel_stream_subgroup\", "
-            "\"per_splat\", \"tiled_8x8\", \"pair_partial\"],\n"
+            "\"per_splat\", \"tiled_8x8\", \"pair_partial\", "
+            "\"pixel_stream_chunked\"],\n"
          << "    \"global_merge\": [\"native_atomic\", \"u32_cas\", "
             "\"gaussian_major_fixed_reduce\"],\n"
          << "    \"tile_shape\": [\"none\", \"8x8\"],\n"

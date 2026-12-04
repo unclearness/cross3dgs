@@ -39,7 +39,13 @@ object NativeBridge {
 
     external fun setInitSeed(value: Int): Boolean
 
+    /** Opt-in speedup bitmask (1 tile cull, 2 tile SSIM, 4 bf16 SR, 8 sparse Adam, 16 stride 2). */
+    external fun setPerfFlags(value: Int): Boolean
+
     external fun setTileBinCapacity(value: Int): Boolean
+
+    /** Speed mode: quality | normal | fast (default; cross3dgs/speed_mode.h). */
+    external fun setSpeedMode(value: String): Boolean
 
     external fun requestStop()
     /**

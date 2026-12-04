@@ -10,7 +10,8 @@ std::string AdamShader(uint32_t group, float learning_rate_xyz,
                        uint32_t max_steps, bool multistep,
                        uint32_t mu_start, uint32_t mu_stage2,
                        uint32_t mu_n1, uint32_t mu_n2,
-                       bool fp32_moments) {
+                       bool fp32_moments, bool stochastic_rounding,
+                       uint32_t sparse_sh_vec4s, bool sparse_sh_reordered) {
     std::string source = R"(#version 450
 layout(local_size_x=256) in;
 layout(std430,binding=0) buffer Parameter { vec4 value[]; } parameter;
@@ -23,9 +24,17 @@ vec4 load_bf16(uvec2 packed) {
                           packed.y&0xffffu,packed.y>>16u);
     return uintBitsToFloat(half_bits<<16u);
 }
+// PCG hash (Jarzynski and Olano, "Hash Functions for GPU Rendering",
+// JCGT 2020): random bits for stochastic rounding of BF16 moments.
+uint sr_state=0u;
+uint sr_next() {
+    sr_state=sr_state*747796405u+2891336453u;
+    uint word=((sr_state>>((sr_state>>28u)+4u))^sr_state)*277803737u;
+    return (word>>22u)^word;
+}
 uvec2 store_bf16(vec4 value) {
     uvec4 bits=floatBitsToUint(value);
-    bits+=uvec4(0x7fffu)+((bits>>16u)&uvec4(1u));
+    BF16_ROUNDING
     uvec4 half_bits=bits>>16u;
     return uvec2(half_bits.x|(half_bits.y<<16u),
                  half_bits.z|(half_bits.w<<16u));
@@ -35,6 +44,7 @@ void main() {
     uint i=gl_GlobalInvocationID.x;
     if(i>=(GROUP==4 ? meta.value.y*12u : meta.value.y)) return;
     MU_GATE
+    SR_SEED
     vec4 physical=parameter.value[i];
     vec4 unconstrained=physical;
     vec4 grad=gradient.value[i];
@@ -89,6 +99,36 @@ void main() {
         source = Replace(std::move(source), "MU_GATE", "");
         source = Replace(std::move(source), "MU_ZERO", "");
     }
+    if (sparse_sh_vec4s != 0) {
+        // Split-path sparse Adam (sparse_adam mode 3): skip the SH-rest
+        // update of Gaussians not rendered this step. Zero rgb_grad bits
+        // (either sign) imply zero SH-rest gradients for that Gaussian.
+        if (group != 4 || multistep)
+            throw std::logic_error("sparse SH gate needs the SH-rest group");
+        source = Replace(std::move(source),
+            "layout(std430,binding=4) readonly buffer OptimizerMeta { uvec4 value; } meta;",
+            "layout(std430,binding=4) readonly buffer OptimizerMeta { uvec4 value; } meta;\n"
+            "layout(std430,binding=5) readonly buffer RgbGradBits { uvec4 value[]; } rgb_grad_bits;");
+        const std::string gaussian =
+            sparse_sh_reordered
+                ? "(i/384u)*32u+(i%32u)"
+                : "i/" + std::to_string(sparse_sh_vec4s) + "u";
+        source = Replace(std::move(source), "    MU_GATE\n",
+            "    MU_GATE\n"
+            "    {\n"
+            "        uvec4 rgb_bits=rgb_grad_bits.value[" + gaussian + "];\n"
+            "        if(((rgb_bits.x|rgb_bits.y|rgb_bits.z)&0x7fffffffu)==0u) return;\n"
+            "    }\n");
+    }
+    const bool sr = !fp32_moments && stochastic_rounding;
+    source = Replace(std::move(source), "BF16_ROUNDING",
+        sr ? "uint sr_a=sr_next(),sr_b=sr_next();\n"
+             "    bits+=uvec4(sr_a&0xffffu,sr_a>>16u,sr_b&0xffffu,sr_b>>16u);"
+           : "bits+=uvec4(0x7fffu)+((bits>>16u)&uvec4(1u));");
+    source = Replace(std::move(source), "SR_SEED",
+        sr ? "sr_state=i*2654435761u^(meta.value.x*2246822519u+"
+                 + std::to_string(3266489917u + group * 668265263u) + "u);"
+           : "");
     source = Replace(std::move(source), "GROUP", std::to_string(group));
     source = Replace(std::move(source), "LR_XYZ",
                      std::to_string(learning_rate_xyz));

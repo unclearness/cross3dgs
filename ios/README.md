@@ -5,8 +5,11 @@ GPU through MoltenVK:
 
 | App | CMake target | Bundle ID | What it does |
 |---|---|---|---|
-| cross3dgs | `cross3dgs_ios` | `org.unclearness.cross3dgs` | Trains on a bundled Mip-NeRF 360 scene and evaluates the held-out views |
+| cross3dgs | `cross3dgs_ios` | `org.unclearness.cross3dgs`* | Trains on a bundled Mip-NeRF 360 scene and evaluates the held-out views |
 | cross3dgs_e2e | `cross3dgs_e2e_ios` | `org.unclearness.cross3dgs.e2e` | ARKit capture, frame extraction, SfM, training, and a free-view viewer ([e2e/README.md](e2e/README.md)) |
+
+\* Default; `-DCROSS_3DGS_IOS_BUNDLE_ID` changes it (the e2e app follows
+with `.e2e`), see [Build and install](#build-and-install).
 
 This page covers the training app. Prerequisites are listed in the
 [top-level README](../README.md#ios).
@@ -37,7 +40,21 @@ xcrun devicectl device install app --device <udid> \
 ```
 
 - Signing is automatic with the team of an Apple ID signed in to Xcode
-  (Settings > Accounts). A free personal team works, with 7-day profiles.
+  (Settings > Accounts). A free personal team works, with these limits:
+  - A bundle id belongs to one team. If signing fails with "cannot be
+    registered to your development team because it is not available",
+    another team holds `org.unclearness.cross3dgs`; configure with your own,
+    `-DCROSS_3DGS_IOS_BUNDLE_ID=com.<you>.cross3dgs` (the e2e app becomes
+    `<id>.e2e`), and pass the same id to `benchmark_ios.py --bundle-id`.
+  - Profiles and device registrations expire after 7 days. "Your team has no
+    devices from which to generate a provisioning profile" means the device
+    must be registered again: build once from Xcode with the iPhone as the
+    run destination, or with `xcodebuild -scheme cross3dgs_ios
+    -destination platform=iOS,id=<udid> -allowProvisioningUpdates
+    -allowProvisioningDeviceRegistration` (configure with
+    `-DCMAKE_XCODE_GENERATE_SCHEME=ON`).
+  - At most three apps signed by a free team can be installed on a device;
+    remove one to install another.
 - The app requests `com.apple.developer.kernel.increased-memory-limit`. If
   your signing account rejects it, configure with
   `-DCROSS_3DGS_IOS_INCREASED_MEMORY_LIMIT=OFF`.
@@ -74,6 +91,6 @@ To copy a single file by hand:
 
 ```sh
 xcrun devicectl device copy from --device <udid> \
-      --domain-type appDataContainer --domain-identifier org.unclearness.cross3dgs \
+      --domain-type appDataContainer --domain-identifier <bundle id> \
       --source Documents/out/bicycle/bench.json --destination bench.json
 ```

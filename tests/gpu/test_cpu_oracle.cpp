@@ -659,17 +659,25 @@ int RunCase(const OracleCase& scene, std::ostream& report,
 
     const auto evaluate = [&](int mode) -> int {
         const bool atomic_free = mode == 2;
-        GaussianForwardProgram program(
-                {.width = scene.width,
-                 .height = scene.height,
-                 .gaussian_capacity = scene.state.size(),
-                 .tile_size = 16,
-                 .tile_bin_capacity = 32,
-                 .enable_backward = true,
-                 .sh_degree = scene.sh_degree,
-                 .force_split_sh_rest_storage =
-                         force_split_sh_rest_storage,
-                 .atomic_free_exact_backward = atomic_free});
+        // Modes 3/4: pixel-stream subgroup CAS backward (the Mali schedule)
+        // without and with the chunked shared-memory reduction.
+        const bool pixel_stream = mode == 3 || mode == 4;
+        const uint32_t chunk = mode == 4 ? 16u : 0u;
+        GaussianForwardConfig gradient_config{
+                .width = scene.width,
+                .height = scene.height,
+                .gaussian_capacity = scene.state.size(),
+                .tile_size = 16,
+                .tile_bin_capacity = 32,
+                .enable_backward = true,
+                .sh_degree = scene.sh_degree,
+                .force_split_sh_rest_storage =
+                        force_split_sh_rest_storage,
+                .atomic_free_exact_backward = atomic_free};
+        gradient_config.chunked_raster_backward = chunk;
+        gradient_config.force_pixel_subgroup_backward = pixel_stream;
+        gradient_config.force_cas_scatter_backward = pixel_stream;
+        GaussianForwardProgram program(gradient_config);
         program.uploadState(scene.state);
         FloatImage target;
         target.width = scene.width;
@@ -685,7 +693,10 @@ int RunCase(const OracleCase& scene, std::ostream& report,
         const auto gradients = program.downloadGradients();
         const std::string backward = mode == 0
                 ? program.schedule().schedule_candidate_id
-                : atomic_free ? "exact_pair_gather" : "exact_scatter";
+                : atomic_free ? "exact_pair_gather"
+                : mode == 3   ? "pixel_stream_cas"
+                : mode == 4   ? "pixel_stream_cas_chunk16"
+                              : "exact_scatter";
 
         double forward_max = 0.0;
         bool finite_outputs = std::isfinite(gpu_loss) &&
@@ -753,6 +764,9 @@ int RunCase(const OracleCase& scene, std::ostream& report,
                 .force_split_sh_rest_storage =
                         force_split_sh_rest_storage,
                 .atomic_free_exact_backward = atomic_free};
+        optimizer_config.chunked_raster_backward = chunk;
+        optimizer_config.force_pixel_subgroup_backward = pixel_stream;
+        optimizer_config.force_cas_scatter_backward = pixel_stream;
         GaussianForwardProgram optimizer(optimizer_config);
         optimizer.uploadState(scene.state);
         optimizer.uploadTarget(target);
@@ -858,7 +872,12 @@ int RunCase(const OracleCase& scene, std::ostream& report,
         failures += evaluate(1);
         report << ",\n";
         failures += evaluate(2);
+        report << ",\n";
+        failures += evaluate(3);
+        report << ",\n";
+        failures += evaluate(4);
     }
+
     report << "\n  ]\n  }";
     return failures;
 }

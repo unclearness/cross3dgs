@@ -16,7 +16,8 @@ void GaussianForwardProgram::Impl::addForwardPasses(bool adreno_camera_workaroun
                  SelectCameraShader(adreno_camera_workaround,
                                     config.randomize_training_views,
                                     config.epoch_shuffle_training_views,
-                                    config.training_view_seed),
+                                    config.training_view_seed,
+                                    config.pixel_stride == 2),
                  {camera, camera_atlas, optimizer_meta},
                  {{camera, gpu::PipelineStage::Compute, gpu::AccessMode::Write, {}},
                   {camera_atlas,
@@ -96,7 +97,8 @@ void GaussianForwardProgram::Impl::addForwardPasses(bool adreno_camera_workaroun
                                       config.enable_optimizer, reorder_sh,
                                       adreno_camera_workaround, igs_edge_enabled,
                                       config.byte_targets, split_sh_rest_storage,
-                                      config.enable_mip3d_filter),
+                                      config.enable_mip3d_filter,
+                                      config.exact_tile_cull),
                      std::move(projection_forward_buffers),
                      std::move(projection_forward_resources),
                      gpu::DispatchDesc::Direct(static_cast<uint32_t>(
@@ -233,9 +235,15 @@ void GaussianForwardProgram::Impl::addForwardPasses(bool adreno_camera_workaroun
         emit_resources.push_back(
                 {depth_vals_a, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}});
     }
+    if (config.exact_tile_cull) {
+        emit_buffers.push_back(conic_opacity);
+        emit_resources.push_back(
+                {conic_opacity, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}});
+    }
     program.addPass({"emit_radix_pairs",
                      EmitPairsShader(config.gaussian_capacity, pair_capacity,
-                                     depth_bits, config.full_depth_sort),
+                                     depth_bits, config.full_depth_sort,
+                                     config.exact_tile_cull),
                      std::move(emit_buffers), std::move(emit_resources),
                      pair_dispatch()});
     AddRadixSortU32(program, radix_keys_a, radix_values_a, radix_keys_b, radix_values_b,
@@ -250,20 +258,30 @@ void GaussianForwardProgram::Impl::addForwardPasses(bool adreno_camera_workaroun
               {radix_meta, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
               {tile_offsets, gpu::PipelineStage::Compute, gpu::AccessMode::Write, {}}},
              pair_dispatch()});
+    std::vector<gpu::BufferVariable> range_end_buffers{
+            radix_keys_a, radix_meta,     tile_offsets, tile_counts,  overflow,
+            radix_values_a, projected,    conic_opacity, tile_masks};
+    std::vector<gpu::ResourceUse> range_end_resources{
+            {radix_keys_a, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
+            {radix_meta, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
+            {tile_offsets, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
+            {tile_counts, gpu::PipelineStage::Compute, gpu::AccessMode::Write, {}},
+            {overflow, gpu::PipelineStage::Compute, gpu::AccessMode::ReadWrite, {}},
+            {radix_values_a, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
+            {projected, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
+            {conic_opacity, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
+            {tile_masks, gpu::PipelineStage::Compute, gpu::AccessMode::Write, {}}};
+    if (config.pixel_stride == 2) {
+        // Binding 9: the per-step (half-resolution) grid width.
+        range_end_buffers.push_back(camera);
+        range_end_resources.push_back(
+                {camera, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}});
+    }
     program.addPass(
             {"find_tile_ends",
-             RangeEndsShader(depth_bits, config.tile_bin_capacity, grid_width),
-             {radix_keys_a, radix_meta, tile_offsets, tile_counts, overflow,
-              radix_values_a, projected, conic_opacity, tile_masks},
-             {{radix_keys_a, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
-              {radix_meta, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
-              {tile_offsets, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
-              {tile_counts, gpu::PipelineStage::Compute, gpu::AccessMode::Write, {}},
-              {overflow, gpu::PipelineStage::Compute, gpu::AccessMode::ReadWrite, {}},
-              {radix_values_a, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
-              {projected, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
-              {conic_opacity, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
-              {tile_masks, gpu::PipelineStage::Compute, gpu::AccessMode::Write, {}}},
+             RangeEndsShader(depth_bits, config.tile_bin_capacity, grid_width,
+                             config.pixel_stride == 2),
+             std::move(range_end_buffers), std::move(range_end_resources),
              pair_dispatch()});
     program.addPass(
             {"tile_raster",

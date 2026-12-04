@@ -36,6 +36,24 @@ inline constexpr const char* kSchedulePolicyId =
 inline constexpr uint32_t kTiledBackwardMinSubgroupSize = 8;
 inline constexpr uint32_t kTiledBackwardSharedBytes = 49152;
 
+// Chunked pixel-stream backward (work_assignment pixel_stream_chunked,
+// HC-SUBGROUP-CHUNKED-01), shared by the ledger and the runtime. The 128-lane
+// kernel keeps one 9-float partial per (subgroup, chunk splat) in shared
+// memory, sized for the narrowest subgroup the device may launch, plus the
+// staged splat data (id, mask, conic, center, rgb) and the chunk terminal.
+inline constexpr uint32_t kChunkedBackwardDefaultChunk = 16;
+inline constexpr uint32_t kChunkedBackwardMinSubgroupSize = 4;
+inline constexpr uint32_t ChunkedBackwardMaxSubgroups(uint32_t min_lanes) {
+    return min_lanes >= kChunkedBackwardMinSubgroupSize
+                   ? (128u / min_lanes < 32u ? 128u / min_lanes : 32u)
+                   : 32u;
+}
+inline constexpr uint64_t ChunkedBackwardSharedBytes(uint32_t min_lanes,
+                                                     uint32_t chunk) {
+    return uint64_t{ChunkedBackwardMaxSubgroups(min_lanes)} * chunk * 9u * 4u +
+           uint64_t{chunk} * (4u + 4u + 16u + 8u + 16u) + 4u;  // vec3 padded
+}
+
 // Candidate schedule tuple. Every field selects among semantics-preserving
 // lowerings only; quality-changing choices (SH degree, density strategy,
 // Sobol sampled backward, capacity) are a separate operating point and are

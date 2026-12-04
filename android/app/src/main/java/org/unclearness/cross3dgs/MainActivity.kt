@@ -78,6 +78,8 @@ class MainActivity : Activity(), NativeBridge.Listener {
     private var backwardCandidate = "auto"
     private var trainingViewSeed = 42
     private var initSeed = 42
+    private var perfFlags = 0
+    private var speedMode = "fast"
     private var tileBinCapacity = 2048
     private val resultButtons = mutableListOf<Button>()
     private val logLines = ArrayDeque<String>()
@@ -117,6 +119,8 @@ class MainActivity : Activity(), NativeBridge.Listener {
         trainingViewSeed = intent.getIntExtra("training_view_seed", 42)
             .coerceAtLeast(0)
         initSeed = intent.getIntExtra("init_seed", 42).coerceAtLeast(0)
+        perfFlags = intent.getIntExtra("perf_flags", 0).coerceIn(0, 255)
+        speedMode = intent.getStringExtra("speed_mode") ?: "fast"
         tileBinCapacity = intent.getIntExtra("tile_bin_capacity", 2048)
         backwardCandidate = intent.getStringExtra("backward_candidate")
             ?.takeIf {
@@ -501,6 +505,8 @@ class MainActivity : Activity(), NativeBridge.Listener {
             return
         }
         if (!NativeBridge.setInitSeed(initSeed) ||
+            !NativeBridge.setPerfFlags(perfFlags) ||
+            !NativeBridge.setSpeedMode(speedMode) ||
             !NativeBridge.setTileBinCapacity(tileBinCapacity)) {
             Toast.makeText(
                 this, "Failed to set seed or pair capacity", Toast.LENGTH_SHORT)

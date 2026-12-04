@@ -900,6 +900,18 @@ bool runGradientMatrix(const std::filesystem::path& output_dir,
         } else if(logical_candidate=="pixel_subgroup_cas") {
             gather_config.force_pixel_subgroup_backward=true;
             gather_config.force_cas_scatter_backward=true;
+        } else if(logical_candidate=="pixel_subgroup_cas_chunk16") {
+            // Chunked pixel-stream CAS: one CAS per splat per workgroup
+            // chunk instead of per subgroup. Probe-only permission so the
+            // Qualcomm pixel-scatter reject can be re-examined on device;
+            // production admission remains ledger-side. Adreno 0x5143
+            // (2026-12-01): completes but FAILS conformance (about half of
+            // each gradient lost); a gl_SubgroupID-free slot variant hung the
+            // GPU. Consistent with HC-ATOMIC-SCATTER-QCOM-01.
+            gather_config.force_pixel_subgroup_backward=true;
+            gather_config.force_cas_scatter_backward=true;
+            gather_config.chunked_raster_backward=16;
+            gather_config.unsafe_allow_rejected_schedule=true;
         } else if(logical_candidate=="pixel_subgroup_native") {
             gather_config.force_pixel_subgroup_backward=true;
         } else if(logical_candidate=="per_splat_native") {
@@ -946,6 +958,11 @@ bool runGradientMatrix(const std::filesystem::path& output_dir,
                 (logical_candidate=="pixel_subgroup_cas" &&
                  candidate_schedule.backward_work_assignment==
                          "pixel_stream_subgroup" &&
+                 candidate_schedule.backward_global_merge=="u32_cas") ||
+                (logical_candidate=="pixel_subgroup_cas_chunk16" &&
+                 candidate_schedule.backward_work_assignment==
+                         "pixel_stream_chunked" &&
+                 candidate_schedule.backward_chunk_size==16u &&
                  candidate_schedule.backward_global_merge=="u32_cas") ||
                 (logical_candidate=="per_splat_native" &&
                  candidate_schedule.backward_work_assignment=="per_splat" &&

@@ -103,6 +103,10 @@ def main() -> None:
     parser.add_argument("--config", type=Path,
                         default=Path("configs/standard_quality.json"))
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--bundle-id",
+                        help="bundle id the app was built with "
+                             "(CROSS_3DGS_IOS_BUNDLE_ID); default: the preset's "
+                             "ios_launch.bundle_id")
     parser.add_argument("--iterations", type=int,
                         help="override preset --train-iterations (smoke runs)")
     parser.add_argument("--gaussian-capacity", type=int,
@@ -127,7 +131,7 @@ def main() -> None:
 
     root = Path(__file__).resolve().parents[1]
     config = json.loads(args.config.read_text(encoding="utf-8"))
-    bundle_id = config["ios_launch"]["bundle_id"]
+    bundle_id = args.bundle_id or config["ios_launch"]["bundle_id"]
     device = args.device
     output = args.output
     output.mkdir(parents=True, exist_ok=True)

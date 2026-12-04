@@ -26,6 +26,7 @@
 #include "cross3dgs/gaussian_state.h"
 #include "cross3dgs/gpu/gpu_program.h"
 #include "cross3dgs/orbit_view.h"
+#include "cross3dgs/speed_mode.h"
 #include "surface_renderer.h"
 
 namespace cross3dgs_android {
@@ -48,6 +49,11 @@ using cross3dgs::Camera;
 using cross3dgs::FloatImage;
 using cross3dgs::GaussianForwardProgram;
 using cross3dgs::GaussianStateCpu;
+using cross3dgs::ParseSpeedMode;
+using cross3dgs::SpeedMode;
+using cross3dgs::SpeedModeName;
+using cross3dgs::SpeedModeSettings;
+using cross3dgs::SpeedModeSettingsFor;
 
 JavaVM* g_vm = nullptr;
 jobject g_listener = nullptr;
@@ -68,6 +74,32 @@ std::atomic<uint32_t> g_training_view_seed{42};
 // Seed of the random initial rotations when no checkpoint is given, as the
 // desktop trainer's --init-seed.
 std::atomic<uint32_t> g_init_seed{42};
+// Opt-in performance flags (bitmask) for the next run; 0 keeps the
+// historical recipe. bench.json records the value actually used.
+constexpr uint32_t kPerfExactTileCull = 1u;
+constexpr uint32_t kPerfTileSsim = 2u;
+constexpr uint32_t kPerfBf16StochasticRounding = 4u;
+constexpr uint32_t kPerfSparseAdam = 8u;
+constexpr uint32_t kPerfPixelStride2 = 16u;
+// Diagnostic: per-pass fenced submission on Qualcomm with per-pass host
+// timings averaged over the final kPassTimingSteps steps.
+constexpr uint32_t kPerfPassTiming = 32u;
+// Pixel-stream raster backward with shared-memory splat chunks:
+// 64 -> 16 splats, 128 -> 8 splats, both -> 4 splats.
+constexpr uint32_t kPerfChunkedBackward = 64u;
+constexpr uint32_t kPerfChunkedBackward8 = 128u;
+constexpr uint32_t kPerfFlagsMax = 255u;
+uint32_t ChunkSizeFromPerfFlags(uint32_t flags) {
+    const bool c16 = (flags & kPerfChunkedBackward) != 0;
+    const bool c8 = (flags & kPerfChunkedBackward8) != 0;
+    return c16 && c8 ? 4u : c16 ? 16u : c8 ? 8u : 0u;
+}
+constexpr uint32_t kPassTimingSteps = 300u;
+std::atomic<uint32_t> g_perf_flags{0};
+// cross3dgs::SpeedMode for the next run (intent extra speed_mode); adds its
+// bundle on top of perf_flags. bench.json records it.
+std::atomic<uint32_t> g_speed_mode{
+        static_cast<uint32_t>(cross3dgs::kDefaultSpeedMode)};
 // Off by default: the benchmark app keeps its render-only preview.
 std::atomic<bool> g_training_preview_panels{false};
 std::mutex g_training_preview_mutex;
@@ -375,6 +407,16 @@ RunResult RunTraining(const std::filesystem::path& scene_dir,
     double final_state_readback_seconds = 0.0;
     const bool preview_panels = g_training_preview_panels.load();
     const auto training_start = Clock::now();
+    const uint32_t perf_flags = g_perf_flags.load();
+    const auto speed_mode = static_cast<SpeedMode>(g_speed_mode.load());
+    const SpeedModeSettings mode = SpeedModeSettingsFor(speed_mode);
+    // Effective moments: a mode with BF16 SR overrides the preset's fp32;
+    // recorded as bf16sr like the desktop CLI.
+    const bool stochastic_rounding =
+            (perf_flags & kPerfBf16StochasticRounding) != 0 ||
+            mode.bf16_stochastic_moments;
+    const std::string effective_moments =
+            stochastic_rounding ? std::string("bf16sr") : adam_moments;
     {
         NotifyLog("Building Vulkan training pipelines");
         NotifyLog(stochastic_samples == 0
@@ -409,9 +451,23 @@ RunResult RunTraining(const std::filesystem::path& scene_dir,
                  .enable_mcmc = enable_mcmc,
                  .mcmc_clone_offset = mcmc_clone_offset,
                  .mcmc_gradient_sampling = mcmc_gradient_sampling,
+                 .exact_tile_cull = !atomic_free_exact &&
+                         ((perf_flags & kPerfExactTileCull) != 0 ||
+                          mode.exact_tile_cull),
+                 .tile_ssim = (perf_flags & kPerfTileSsim) != 0 || mode.tile_ssim,
+                 .pixel_stride = (perf_flags & kPerfPixelStride2) != 0
+                         ? 2u : mode.pixel_stride,
                  .scale_regularizer = enable_mcmc ? 0.01f : 0.0f,
                  .opacity_regularizer = enable_mcmc ? 0.01f : 0.0f,
-                 .fp32_adam_moments = adam_moments == "fp32",
+                 .fp32_adam_moments = effective_moments == "fp32",
+                 .bf16_stochastic_rounding = stochastic_rounding,
+                 .sparse_adam = (perf_flags & kPerfSparseAdam) != 0
+                         ? 3u : mode.sparse_adam,
+                 .chunked_raster_backward =
+                         ChunkSizeFromPerfFlags(perf_flags),
+                 .prefer_chunked_raster_backward =
+                         mode.prefer_chunked_raster_backward,
+
                  .stochastic_backward_samples = stochastic_samples,
                  .atomic_free_exact_backward = atomic_free_exact,
                  .force_pixel_subgroup_backward = force_pixel_cas,
@@ -419,7 +475,9 @@ RunResult RunTraining(const std::filesystem::path& scene_dir,
                          force_per_splat_pair || force_per_splat_cas,
                  .force_cas_scatter_backward =
                          force_pixel_cas || force_per_splat_cas,
-                 .byte_targets = true},
+                 .byte_targets = true,
+                 .fenced_per_pass_timing =
+                         (perf_flags & kPerfPassTiming) != 0},
                 context);
         {
             std::ofstream ledger_output(output_dir / "candidate_ledger.json",
@@ -476,6 +534,9 @@ RunResult RunTraining(const std::filesystem::path& scene_dir,
                     cameras[0].width, cameras[0].height);
         }
         NotifyLog("Optimization started");
+        std::vector<cross3dgs::gpu::HostPassTiming> pass_timing_sums;
+
+        uint32_t pass_timing_samples = 0;
         const auto optimization_loop_start = Clock::now();
         for (uint32_t iteration = 0; iteration < iterations; iteration++) {
             if (g_cancel.load(std::memory_order_relaxed)) break;
@@ -498,6 +559,21 @@ RunResult RunTraining(const std::filesystem::path& scene_dir,
                     std::chrono::duration<double>(
                             step_end - optimization_loop_start).count());
             completed = iteration + 1;
+            if ((perf_flags & kPerfPassTiming) != 0 &&
+                completed + kPassTimingSteps > iterations) {
+                const auto& timings = trainer.lastFencedHostTimings();
+                if (pass_timing_sums.empty()) {
+                    pass_timing_sums = timings;
+                    for (auto& t : pass_timing_sums) t.host_microseconds = 0.0;
+                }
+                if (pass_timing_sums.size() == timings.size()) {
+                    for (size_t i = 0; i < timings.size(); i++) {
+                        pass_timing_sums[i].host_microseconds +=
+                                timings[i].host_microseconds;
+                    }
+                    pass_timing_samples++;
+                }
+            }
             const bool report = completed == 1 ||
                     completed == iterations ||
                     completed % std::max(progress_every, 1u) == 0;
@@ -552,6 +628,12 @@ RunResult RunTraining(const std::filesystem::path& scene_dir,
         optimization_loop_wall_seconds = std::chrono::duration<double>(
                 Clock::now() - optimization_loop_start).count();
         training_stats = trainer.stats();
+        if (pass_timing_samples > 0) {
+            for (auto& t : pass_timing_sums) {
+                t.host_microseconds /= pass_timing_samples;
+            }
+            training_stats.fenced_host_timings = pass_timing_sums;
+        }
         training_schedule = trainer.schedule();
         {
             const glm::uvec4 f = trainer.debugForwardCounts();
@@ -767,13 +849,15 @@ RunResult RunTraining(const std::filesystem::path& scene_dir,
               << "  \"density_strategy\": \"" << density_strategy
               << "\",\n"
               << "  \"view_order\": \"" << view_order << "\",\n"
-              << "  \"adam_moments\": \"" << adam_moments << "\",\n"
+              << "  \"adam_moments\": \"" << effective_moments << "\",\n"
               << "  \"mcmc_clone_offset\": " << mcmc_clone_offset
               << ",\n"
               << "  \"mcmc_gradient_sampling\": "
               << mcmc_gradient_sampling << ",\n"
               << "  \"training_view_seed\": "
               << g_training_view_seed.load() << ",\n"
+              << "  \"perf_flags\": " << perf_flags << ",\n"
+              << "  \"speed_mode\": \"" << SpeedModeName(speed_mode) << "\",\n"
               << "  \"alpha_cap\": 0.999,\n"
               << "  \"requested_gaussian_capacity\": "
               << resolved_gaussian_capacity << ",\n"
@@ -1115,6 +1199,7 @@ std::string RunScheduleProbe(const std::string& mode,
         mode ==
         "conformance_per_splat_cas_production_footprint_negative_control" ||
         mode == "conformance_pixel_subgroup_cas" ||
+        mode == "conformance_pixel_subgroup_cas_chunk16" ||
         mode == "conformance_exact_pair_gather" ||
         mode == "conformance_exact_pair_gather_split_sh_rest" ||
         mode == "conformance_per_splat_pair_reduce_split_sh_rest") {
@@ -1448,6 +1533,27 @@ JNIEXPORT void JNICALL
 Java_org_unclearness_cross3dgs_NativeBridge_requestStop(
         JNIEnv*, jclass) {
     g_cancel = true;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_unclearness_cross3dgs_NativeBridge_setPerfFlags(
+        JNIEnv*, jclass, jint value) {
+    if (value < 0 || value > static_cast<jint>(kPerfFlagsMax) ||
+        g_running.load()) {
+        return JNI_FALSE;
+    }
+
+    g_perf_flags.store(static_cast<uint32_t>(value));
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_unclearness_cross3dgs_NativeBridge_setSpeedMode(
+        JNIEnv* env, jclass, jstring value) {
+    const auto mode = ParseSpeedMode(FromJString(env, value));
+    if (!mode || g_running.load()) return JNI_FALSE;
+    g_speed_mode.store(static_cast<uint32_t>(*mode));
+    return JNI_TRUE;
 }
 
 JNIEXPORT jboolean JNICALL

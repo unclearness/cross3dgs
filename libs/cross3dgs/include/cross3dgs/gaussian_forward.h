@@ -109,11 +109,47 @@ struct GaussianForwardConfig {
     // False keeps the legacy packed (tile << bits | quantized-depth) key,
     // whose ~20 depth bits tie-break by splat id.
     bool full_depth_sort = false;
+    // Emit tile pairs only for tiles the alpha >= 1/255 ellipse reaches
+    // (exact per-row spans) instead of every tile of its bounding box.
+    // The dropped pairs had an all-zero subtile mask, so the render and
+    // gradients are unchanged. Incompatible with atomic_free_exact_backward,
+    // whose pair-gradient addressing assumes the full rectangle.
+    bool exact_tile_cull = false;
+    // PennyGS tile SSIM: 16x16 non-overlapping uniform windows (grid origin
+    // shifted each step); L1+SSIM value and gradient in one pass. Replaces
+    // the separable 11x11 Gaussian SSIM (a different loss, not bit-equal).
+    bool tile_ssim = false;
+    // 2 = strided pixel sampling (PennyGS/Turbo-GS): each training step
+    // renders one pixel of every 2x2 block (offset cycling over the four
+    // positions) as a half-resolution camera with a shifted principal point
+    // and a 0.3/4 screen dilation, so Gaussians are evaluated at the true
+    // full-resolution pixel centers. Requires resident targets and SSIM.
+    uint32_t pixel_stride = 1;
     float scale_regularizer = 0.0f;
     float opacity_regularizer = 0.0f;
     // Use full FP32 Adam first/second moments instead of the compact BF16
     // storage path. Intended for quality attribution and memory permitting.
     bool fp32_adam_moments = false;
+    // BF16 moment stores use stochastic rounding (random low 16 bits added
+    // before truncation) instead of round-to-nearest-even. RNE stalls the
+    // second moment once its per-step EMA change drops below half a BF16 ulp.
+    bool bf16_stochastic_rounding = false;
+    // Fused projection-backward+Adam skips Gaussians whose screen-space
+    // gradients are all zero this step (not rendered): their parameters and
+    // moments stay frozen, as in gsplat/Taming sparse ("visible") Adam.
+    // 0 off; 1 skip all; 2 skip all but the scale/opacity regularizer step;
+    // 3 skip only the SH-rest update (see ProjectionBackwardShader).
+    uint32_t sparse_adam = 0;
+    // Pixel-stream subgroup raster backward (raster_l1_backward): stage this
+    // many splats per tile in shared memory and reduce subgroup partials
+    // across the workgroup before one atomic per splat component. 0 off.
+    uint32_t chunked_raster_backward = 0;
+    // Use the chunked backward only when it is a drop-in for the selected
+    // schedule: the ledger picked pixel_stream_subgroup + u32_cas and accepts
+    // the same tuple with pixel_stream_chunked. Otherwise ignored (no error).
+    // The chunk is a loss with native atomics (PC: +18%), so u32_cas only.
+    bool prefer_chunked_raster_backward = false;
+
     // Store the 12 vec4 SH-rest coefficients as two fixed six-vec4 shards.
     // This is also enabled automatically when the monolithic buffer exceeds
     // maxStorageBufferRange but one shard fits.
@@ -229,7 +265,13 @@ struct GaussianForwardConfig {
     // selected; it does not change the schedule tuple. Probe-only;
     // training and conformance runs must leave this false.
     bool unsafe_negative_control_zero_sh_rest_shard_b = false;
+    // Diagnostic: on Qualcomm, submit and fence each pass separately (the
+    // generic per-pass fenced path) instead of the single fenced batch, so
+    // per-pass host timings are recorded. Adds submit overhead per pass;
+    // never use for time-to-quality measurements.
+    bool fenced_per_pass_timing = false;
 };
+
 
 struct GaussianForwardStats {
     // Pairs lost in the most recent update only; reset at every update.
@@ -272,6 +314,8 @@ struct GaussianScheduleIR {
     std::string backward_work_assignment = "disabled";
     std::string backward_global_merge = "none";
     std::string backward_tile_shape = "none";
+    // Splats per shared-memory chunk for pixel_stream_chunked (0 otherwise).
+    uint32_t backward_chunk_size = 0;
     std::string backward_selection_policy = "fixed_capability_rule";
     std::string schedule_candidate_id;
     std::string policy_selected_candidate_id;
@@ -353,7 +397,11 @@ public:
     // comes from the GPU's own target, so random view orders need no host copy.
     TrainingPreview downloadTrainingPreview();
     GaussianForwardStats stats();
+    // Per-pass host timings of the last fenced step, without the buffer
+    // readbacks stats() performs.
+    const std::vector<gpu::HostPassTiming>& lastFencedHostTimings() const;
     GaussianScheduleIR schedule() const;
+
     std::string candidateLedgerJson() const;
     gpu::DeviceCaps deviceCaps() const;
 

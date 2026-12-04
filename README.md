@@ -38,6 +38,13 @@ COLMAP structure from motion, 3DGS training, and a free-view viewer. The code
 is dual-licensed under the GNU AGPL v3.0 or later and a commercial license
 (see [License](#license)).
 
+> **Faster than the paper.** `main` trains 26–62% faster than the camera-ready
+> version on the paper's eight device configurations, at the same PSNR, with
+> the default speed mode `fast` ([docs/speedup.md](docs/speedup.md)). To
+> reproduce the paper's numbers, use the
+> [`camera-ready`](https://github.com/unclearness/cross3dgs/tree/camera-ready)
+> branch.
+
 ## BibTeX
 
 ```bibtex
@@ -199,7 +206,10 @@ The trainer can also be run directly:
   --output-ply out\bicycle\model.ply
 ```
 
-Add `--viewer --viewer-every 100` to watch the training target and the current
+Training uses the speed mode `fast` unless `--speed-mode quality` or
+`--speed-mode normal` is given (`--extra-arg=--speed-mode --extra-arg=<mode>`
+for `run_desktop.py`); see [docs/speedup.md](docs/speedup.md) for what each
+mode changes. Add `--viewer --viewer-every 100` to watch the training target and the current
 render side by side. `--help` lists every option. `model.ply` uses the standard
 3DGS layout and opens in common splat viewers.
 

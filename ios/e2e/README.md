@@ -12,6 +12,10 @@ phone.
 | Training app | `cross3dgs_ios` | `org.unclearness.cross3dgs` |
 | Capture-to-view integration | `cross3dgs_e2e_ios` | `org.unclearness.cross3dgs.e2e` |
 
+These are the defaults; `-DCROSS_3DGS_IOS_BUNDLE_ID=<id>` sets the training
+app's id and the e2e app's `<id>.e2e`, for example when a free personal team
+cannot register the default (see [../README.md](../README.md#build-and-install)).
+
 As on Android, the two are separate apps; the training app has no camera or
 SfM code.
 

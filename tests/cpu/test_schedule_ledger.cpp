@@ -74,7 +74,7 @@ cross3dgs::ScheduleLedgerWorkload MakeWorkload() {
 int main() {
     const auto unknown = cross3dgs::EnumerateScheduleCandidates(
             MakeDevice(0), MakeWorkload());
-    if (unknown.candidates.size() != 256 ||
+    if (unknown.candidates.size() != 320 ||
         !unknown.policy_selected_candidate_id.empty() ||
         std::any_of(unknown.candidates.begin(), unknown.candidates.end(),
                     [](const auto& candidate) {
@@ -152,6 +152,74 @@ int main() {
         adreno_pixel_cas->accepted) {
         std::cerr << "Adreno pixel/subgroup CAS must remain rejected\n";
         return 1;
+    }
+    // The chunked pixel-stream scatter failed update conformance on Adreno740
+    // and must be rejected there with its own witness.
+    const auto adreno_chunked = std::find_if(
+            adreno_multi.candidates.begin(), adreno_multi.candidates.end(),
+            [](const auto& candidate) {
+                return candidate.fields.work_assignment ==
+                               "pixel_stream_chunked" &&
+                       candidate.fields.global_merge == "u32_cas";
+            });
+    if (adreno_chunked == adreno_multi.candidates.end() ||
+        adreno_chunked->accepted ||
+        std::none_of(adreno_chunked->constraints.begin(),
+                     adreno_chunked->constraints.end(),
+                     [](const auto& constraint) {
+                         return constraint.evidence_key ==
+                                "failure_witness:adreno_chunked_scatter_"
+                                "conformance";
+                     })) {
+        std::cerr << "Adreno chunked pixel-stream CAS must be rejected with "
+                     "its conformance witness\n";
+        return 1;
+    }
+    // Mali-G1-Ultra capability vector (Arm, 16-lane subgroups, 32 KiB shared,
+    // no float32 atomic add). The chunked tuple is admitted but, ranked last
+    // until adoption, never policy-selected: the default stays pixel/subgroup.
+    {
+        auto mali = MakeApple();
+        mali.caps.vendor_id = 0x13b5;
+        mali.caps.subgroup_size = 16;
+        mali.caps.min_subgroup_size = 16;
+        mali.caps.max_shared_memory = 32768;
+        mali.max_storage_buffer_range = 2147483648ull;
+        mali.evidence_key = "g1_ultra_caps";
+        const auto mali_ledger = cross3dgs::EnumerateScheduleCandidates(
+                mali, MakeFixedCommonWorkload());
+        if (mali_ledger.policy_selected_candidate_id.rfind(
+                    "pixel_stream_subgroup.u32_cas.", 0) != 0) {
+            std::cerr << "Mali default must stay pixel/subgroup + CAS: "
+                      << mali_ledger.policy_selected_candidate_id << "\n";
+            return 1;
+        }
+        if (std::none_of(mali_ledger.candidates.begin(),
+                         mali_ledger.candidates.end(),
+                         [](const auto& candidate) {
+                             return candidate.accepted &&
+                                    candidate.fields.work_assignment ==
+                                            "pixel_stream_chunked" &&
+                                    candidate.fields.global_merge == "u32_cas";
+                         })) {
+            std::cerr << "Mali must admit the chunked pixel-stream CAS tuple\n";
+            return 1;
+        }
+        // Subgroups narrower than 4 lanes overflow the 32-slot partials.
+        auto narrow = mali;
+        narrow.caps.min_subgroup_size = 2;
+        const auto narrow_ledger = cross3dgs::EnumerateScheduleCandidates(
+                narrow, MakeFixedCommonWorkload());
+        if (std::any_of(narrow_ledger.candidates.begin(),
+                        narrow_ledger.candidates.end(),
+                        [](const auto& candidate) {
+                            return candidate.accepted &&
+                                   candidate.fields.work_assignment ==
+                                           "pixel_stream_chunked";
+                        })) {
+            std::cerr << "2-lane subgroups must reject the chunked backward\n";
+            return 1;
+        }
     }
     // Adreno740 at one million Gaussians: 192 MB of SH-rest exceeds the
     // 128 MiB range, so the storage is split and only the split
@@ -384,10 +452,12 @@ int main() {
     }
     // Recorded runs are identified by (catalog_version, catalog_sha256), so
     // the catalog bytes must never change as a side effect. A deliberate
-    // change updates this pin.
+    // change updates this pin. History: b2c73066a00085f9… was the catalog of
+    // the paper's runs; 0dbad81352eb751e… adds HC-SUBGROUP-CHUNKED-01 and the
+    // chunked pixel-stream Qualcomm witness (docs/speedup.md).
     if (cross3dgs::ScheduleSha256Hex(
                 cross3dgs::ScheduleConstraintCatalogJson()) !=
-        "b2c73066a00085f940d9661c0db74e1e4c2454280c3dda6be0c55f34a5db8fe8") {
+        "0dbad81352eb751e881573a44ace6f95631ab65a78a83c523ea466bfa2bb0157") {
         std::cerr << "constraint catalog bytes changed without a new version "
                      "or a recorded hash alias: "
                   << cross3dgs::ScheduleSha256Hex(
