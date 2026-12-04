@@ -65,21 +65,24 @@ Training time relative to camera-ready:
 | Qualcomm Adreno 740 (Android) | 10207 | −15% | −19% | **−53%** |
 | Arm Mali-G1 Ultra (Android) | 8503 | −39% | −42% | **−62%** |
 
-Quality (PSNR / SSIM):
+Quality (PSNR / SSIM / LPIPS-AlexNet):
 
 | Device | Camera-ready | `quality` | `normal` | `fast` |
 |---|---|---|---|---|
-| RTX PRO 6000 | 25.30 / 0.767 | 25.29 / 0.768 | 25.32 / 0.768 | 25.34 / 0.757 |
-| RX 9070 XT | 25.30 / 0.767 | 25.33 / 0.769 | 25.33 / 0.768 | 25.35 / 0.757 |
-| Iris Xe | 25.28 / 0.766 | 25.32 / 0.768 | 25.32 / 0.768 | 25.32 / 0.756 |
-| UHD 730 | 25.30 / 0.767 | 25.30 / 0.768 | 25.34 / 0.768 | 25.33 / 0.757 |
-| M5 Pro | 25.29 / 0.767 | 25.32 / 0.768 | 25.30 / 0.768 | 25.36 / 0.757 |
-| A14 | 25.28 / 0.767 | 25.31 / 0.768 | 25.31 / 0.768 | 25.33 / 0.757 |
-| Adreno 740 | 25.29 / 0.767 | 25.32 / 0.767 | 25.31 / 0.768 | 25.33 / 0.757 |
-| Mali-G1 Ultra | 25.30 / 0.767 | 25.33 / 0.768 | 25.31 / 0.768 | 25.34 / 0.757 |
+| RTX PRO 6000 | 25.30 / 0.767 / 0.196 | 25.29 / 0.768 / 0.195 | 25.32 / 0.768 / 0.194 | 25.34 / 0.757 / 0.210 |
+| RX 9070 XT | 25.30 / 0.767 / 0.196 | 25.33 / 0.769 / 0.193 | 25.33 / 0.768 / 0.195 | 25.35 / 0.757 / 0.209 |
+| Iris Xe | 25.28 / 0.766 / 0.196 | 25.32 / 0.768 / 0.194 | 25.32 / 0.768 / 0.195 | 25.32 / 0.756 / 0.210 |
+| UHD 730 | 25.30 / 0.767 / 0.196 | 25.30 / 0.768 / 0.195 | 25.34 / 0.768 / 0.195 | 25.33 / 0.757 / 0.209 |
+| M5 Pro | 25.29 / 0.767 / 0.196 | 25.32 / 0.768 / 0.194 | 25.30 / 0.768 / 0.195 | 25.36 / 0.757 / 0.209 |
+| A14 | 25.28 / 0.767 / 0.196 | 25.31 / 0.768 / 0.195 | 25.31 / 0.768 / 0.195 | 25.33 / 0.757 / 0.210 |
+| Adreno 740 | 25.29 / 0.767 / 0.196 | 25.32 / 0.767 / 0.195 | 25.31 / 0.768 / 0.195 | 25.33 / 0.757 / 0.209 |
+| Mali-G1 Ultra | 25.30 / 0.767 / 0.195 | 25.33 / 0.768 / 0.195 | 25.31 / 0.768 / 0.194 | 25.34 / 0.757 / 0.210 |
 
-LPIPS (AlexNet, desktop and iOS evaluations): camera-ready 0.196,
-`quality` and `normal` 0.193–0.196, `fast` 0.209–0.210.
+`quality` and `normal` keep LPIPS within 0.003 of camera-ready
+(0.193–0.195 against 0.195–0.196). `fast` changes the loss (tile SSIM),
+which raises LPIPS to 0.209–0.210 and lowers SSIM by about 0.01.
+All metrics come from `scripts/common_evaluator.py` on the held-out views. For
+Android and iOS, LPIPS was computed afterwards from the saved renders.
 
 How much `quality` gains depends on the backward schedule that a device
 selects:
