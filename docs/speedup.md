@@ -32,7 +32,8 @@ How to choose a mode:
 | `scripts/run_desktop.py`, `scripts/benchmark_ios.py` | `--extra-arg=--speed-mode --extra-arg=<mode>` |
 | Android training app | intent extra `--es speed_mode <mode>` |
 | `scripts/benchmark_android.py` | `--extra speed_mode=<mode>` |
-| Capture-to-view apps (Android, iOS) | `fast` |
+| Capture-to-view app, Android | 3DGS settings dialog, or intent extra `--es speed_mode <mode>` |
+| Capture-to-view app, iOS | 3DGS settings dialog, or launch argument `-speed_mode <mode>` |
 
 Each run's `bench.json` records `speed_mode` and the options it turned on.
 

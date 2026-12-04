@@ -188,12 +188,19 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         // otherwise relabel the run without changing iterations or capacity.
         optimizationConfig = if (intentPreset != null && intentPreset != manifest.preset) {
             OptimizationConfig.fromPreset(intentPreset)
+                .copy(speedMode = manifest.optimizationConfig.speedMode)
         } else {
             manifest.optimizationConfig
         }
         // Shortens a test run without a settings dialog.
         intent.getIntExtra("iterations", 0).takeIf { it > 0 }?.let {
             optimizationConfig = optimizationConfig.copy(iterations = it)
+        }
+        intent.getStringExtra("speed_mode")?.lowercase()?.let { mode ->
+            require(mode in OptimizationConfig.SPEED_MODES) {
+                "speed_mode must be one of ${OptimizationConfig.SPEED_MODES}: $mode"
+            }
+            optimizationConfig = optimizationConfig.copy(speedMode = mode)
         }
         buildUi()
         RunKeepAliveService.onCancelRequested = {
@@ -254,6 +261,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
                 OptimizationPreset.DEMO
             }
             optimizationConfig = OptimizationConfig.fromPreset(preset)
+                .copy(speedMode = optimizationConfig.speedMode)
             persistPendingConfiguration()
             refresh()
         }
@@ -427,6 +435,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         val capacityInput = numericField(optimizationConfig.gaussianCapacity)
         val shValues = listOf("0", "1", "2", "3")
         val densityValues = listOf("mcmc", "fixed")
+        val speedValues = OptimizationConfig.SPEED_MODES
         val shSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(
                 this@E2eActivity,
@@ -445,6 +454,15 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             setSelection(densityValues.indexOf(
                 optimizationConfig.densityStrategy).coerceAtLeast(0))
         }
+        val speedSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@E2eActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                speedValues,
+            )
+            setSelection(speedValues.indexOf(
+                optimizationConfig.speedMode).coerceAtLeast(0))
+        }
         val form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 0, 48, 0)
@@ -456,6 +474,10 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             addView(shSpinner)
             addView(TextView(this@E2eActivity).apply { text = "Density strategy" })
             addView(densitySpinner)
+            addView(TextView(this@E2eActivity).apply {
+                text = "Speed mode (fast: fastest; quality: same result as without speedups)"
+            })
+            addView(speedSpinner)
         }
         val dialog = AlertDialog.Builder(this)
             .setTitle("3DGS settings")
@@ -486,6 +508,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
                     gaussianCapacity = capacity,
                     shDegree = shValues[shSpinner.selectedItemPosition].toInt(),
                     densityStrategy = densityValues[densitySpinner.selectedItemPosition],
+                    speedMode = speedValues[speedSpinner.selectedItemPosition],
                 )
                 persistPendingConfiguration()
                 refresh()
@@ -1640,6 +1663,9 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         check(NativeBridge.setTrainingPreviewPanels(true)) {
             "failed to enable the training preview panels"
         }
+        check(NativeBridge.setSpeedMode(runConfig.speedMode)) {
+            "failed to set speed mode ${runConfig.speedMode}"
+        }
         val started = NativeBridge.startTraining(
             workspace.root.absolutePath,
             workspace.output.absolutePath,
@@ -1735,7 +1761,9 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         presetButton.text = "Preset: ${preset.name}"
         frameTargetButton.text = "Extract frames: $frameTargetCount"
         optimizationSettingsButton.text =
-            "3DGS ${optimizationConfig.iterations}it " +
+            // Speed mode first: the one-line label truncates at the end.
+            "3DGS ${optimizationConfig.speedMode.uppercase()} " +
+                "${optimizationConfig.iterations}it " +
                 "${optimizationConfig.gaussianCapacity / 1000}k " +
                 "SH${optimizationConfig.shDegree} " +
                 optimizationConfig.densityStrategy.uppercase()

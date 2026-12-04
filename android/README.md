@@ -77,7 +77,8 @@ sets the view-sampling seed, `init_seed` the initialization seed (default 42),
 as on the desktop trainer), `backward_candidate` forces a gradient method
 by name instead of the selected one, and `speed_mode` picks `quality`,
 `normal` or `fast` (default; see [../docs/speedup.md](../docs/speedup.md)).
-The capture-to-view app always trains with `fast`.
+The capture-to-view app defaults to `fast` as well; see
+[E2E_README.md](E2E_README.md) for its setting.
 
 ## Outputs
 

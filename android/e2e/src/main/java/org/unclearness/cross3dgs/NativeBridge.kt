@@ -51,6 +51,13 @@ object NativeBridge {
     external fun setTileBinCapacity(value: Int): Boolean
 
     /**
+     * Speed mode of the next run: quality | normal | fast
+     * (cross3dgs/speed_mode.h). Returns false while a run is active or for an
+     * unknown name.
+     */
+    external fun setSpeedMode(value: String): Boolean
+
+    /**
      * Shows the photo, the render and the loss map of the current training view
      * instead of the render alone. Returns false while a run is active.
      */

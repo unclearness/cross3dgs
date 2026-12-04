@@ -113,3 +113,7 @@ it exists to exercise SfM → optimize → view without walking the phone around
 intent extras. The last one turns off the SfM live preview (SIFT keypoints,
 pair match-quality matrix, growing sparse model in the surface view while
 SfM runs) for new runs; `pipeline_config.sfm_live_preview` records it.
+`-speed_mode quality|normal|fast` sets the speed mode of the run (default
+`fast`, see [../../docs/speedup.md](../../docs/speedup.md)); the 3DGS settings
+dialog has the same field, and `optimization_config.speed_mode` in the
+manifest records it.

@@ -94,3 +94,7 @@ adb shell am start -n org.unclearness.cross3dgs.e2e/org.unclearness.cross3dgs.E2
 
 opens a finished run in the viewer from a chosen registered camera.
 `--ez sfm_preview false` turns off the SfM live preview for new runs.
+`--es speed_mode quality|normal|fast` sets the speed mode of the run (default
+`fast`, see [../docs/speedup.md](../docs/speedup.md)); the 3DGS settings
+dialog has the same choice, and `optimization_config.speed_mode` in the
+manifest records it.
