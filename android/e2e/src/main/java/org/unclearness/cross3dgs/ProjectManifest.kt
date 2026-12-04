@@ -56,15 +56,22 @@ data class OptimizationConfig(
     val gaussianCapacity: Int = OptimizationPreset.DEMO.gaussianCapacity,
     val shDegree: Int = 3,
     val densityStrategy: String = "mcmc",
+    // quality | normal | fast (cross3dgs/speed_mode.h); independent of the
+    // preset, so switching Demo/Full keeps it.
+    val speedMode: String = DEFAULT_SPEED_MODE,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("iterations", iterations)
         put("gaussian_capacity", gaussianCapacity)
         put("sh_degree", shDegree)
         put("density_strategy", densityStrategy)
+        put("speed_mode", speedMode)
     }
 
     companion object {
+        const val DEFAULT_SPEED_MODE = "fast"
+        val SPEED_MODES = listOf("fast", "normal", "quality")
+
         fun fromPreset(preset: OptimizationPreset): OptimizationConfig =
             OptimizationConfig(
                 iterations = preset.iterations,
@@ -84,6 +91,10 @@ data class OptimizationConfig(
                 shDegree = json.optInt("sh_degree", fallback.shDegree),
                 densityStrategy = json.optString(
                     "density_strategy", fallback.densityStrategy),
+                // Manifests written before speed modes: those runs used no
+                // mode; a new run from them uses the default.
+                speedMode = json.optString("speed_mode", DEFAULT_SPEED_MODE)
+                    .takeIf { it in SPEED_MODES } ?: DEFAULT_SPEED_MODE,
             )
         }
     }

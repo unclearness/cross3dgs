@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace cross3dgs {
 using detail::CameraUniform;
@@ -358,7 +359,9 @@ void GaussianForwardProgram::execute() {
         }
     }
     if (m_impl->use_fenced_execution) {
-        if (m_impl->program.deviceCaps().vendor_id == 0x5143) {
+        if (m_impl->program.deviceCaps().vendor_id == 0x5143 &&
+            !m_impl->config.fenced_per_pass_timing) {
+
             m_impl->program.executeAdrenoFencedBatch();
         } else {
             m_impl->program.executeFenced();
@@ -384,6 +387,30 @@ std::string GaussianForwardProgram::firstHangingPass(uint64_t timeout_ns) {
     return m_impl->program.firstHangingPass(timeout_ns);
 }
 
+namespace {
+
+// A strided training step (pixel_stride 2) writes a (W/2)x(H/2) image packed
+// at the start of a full-size buffer; expand it in place (nearest) so
+// previews see a WxH image.
+void ExpandStrided(std::vector<float>& pixels, uint32_t width, uint32_t height,
+                   uint32_t channels) {
+    const uint32_t half_w = width / 2, half_h = height / 2;
+    std::vector<float> full(pixels.size(), 0.0f);
+    const float* half = pixels.data();
+    for (uint32_t y = 0; y < height; y++) {
+        const uint32_t sy = std::min(y / 2, half_h - 1);
+        for (uint32_t x = 0; x < width; x++) {
+            const uint32_t sx = std::min(x / 2, half_w - 1);
+            std::memcpy(&full[(static_cast<size_t>(y) * width + x) * channels],
+                        &half[(static_cast<size_t>(sy) * half_w + sx) * channels],
+                        channels * sizeof(float));
+        }
+    }
+    pixels = std::move(full);
+}
+
+}  // namespace
+
 FloatImage GaussianForwardProgram::downloadColor() {
     const auto& config = m_impl->config;
     const auto bytes = m_impl->program.download(m_impl->color);
@@ -392,6 +419,9 @@ FloatImage GaussianForwardProgram::downloadColor() {
     image.height = config.height;
     image.pixels.resize(static_cast<size_t>(config.width) * config.height * 4);
     std::memcpy(image.pixels.data(), bytes.data(), bytes.size());
+    if (config.pixel_stride == 2) {
+        ExpandStrided(image.pixels, config.width, config.height, 4);
+    }
     return image;
 }
 
@@ -639,6 +669,9 @@ TrainingPreview GaussianForwardProgram::downloadTrainingPreview() {
             impl.program.download(impl.loss_value, pixels * sizeof(float));
     preview.loss.resize(pixels);
     std::memcpy(preview.loss.data(), loss_bytes.data(), loss_bytes.size());
+    if (impl.config.pixel_stride == 2) {
+        ExpandStrided(preview.loss, impl.config.width, impl.config.height, 1);
+    }
     return preview;
 }
 
@@ -675,7 +708,13 @@ GaussianForwardStats GaussianForwardProgram::stats() {
     return result;
 }
 
+const std::vector<gpu::HostPassTiming>&
+GaussianForwardProgram::lastFencedHostTimings() const {
+    return m_impl->program.lastFencedHostTimings();
+}
+
 GaussianScheduleIR GaussianForwardProgram::schedule() const {
+
     return m_impl->schedule_ir;
 }
 

@@ -9,6 +9,8 @@
 //   -run_id <id>               open (or create) a specific run
 //   -preset demo|full          preset for the fresh run
 //   -frame_target_count <n>    frames to extract (8..240)
+//   -speed_mode fast|normal|quality  speed mode of the run (default fast;
+//                              cross3dgs/speed_mode.h)
 //   -auto_start YES            continue the opened run to the end
 //   -image_folder <path>       start a run from a folder of JPEGs
 //                              (Documents-relative or absolute), skipping
@@ -61,6 +63,15 @@ NSArray<NSString*>* RequiredScreenshotStages() {
 NSString* const kSiftScreenshotStage = @"sfm_features";
 NSString* const kMatchingScreenshotStage = @"sfm_matching";
 NSArray<NSString*>* OptionalScreenshotStages() { return @[ kSiftScreenshotStage, kMatchingScreenshotStage ]; }
+
+// Speed modes of cross3dgs/speed_mode.h, in the order the UI lists them.
+NSArray<NSString*>* E2eSpeedModes() { return @[ @"fast", @"normal", @"quality" ]; }
+
+// The config's speed mode; fast for configs written before speed modes.
+NSString* E2eSpeedMode(NSDictionary* config) {
+    NSString* mode = config[@"speed_mode"];
+    return [mode isKindOfClass:NSString.class] && [E2eSpeedModes() containsObject:mode] ? mode : @"fast";
+}
 
 long long NowMs() { return (long long)(CACurrentMediaTime() * 1000.0); }
 
@@ -220,6 +231,15 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
         _optimizationConfig = [_manifest[@"optimization_config"] mutableCopy];
     } else {
         _optimizationConfig = [self configForPreset:_preset];
+        if (_manifest != nil) _optimizationConfig[@"speed_mode"] = E2eSpeedMode(_manifest[@"optimization_config"]);
+    }
+    NSString* launchSpeedMode = [[args stringForKey:@"speed_mode"] lowercaseString];
+    if (launchSpeedMode != nil) {
+        if (![E2eSpeedModes() containsObject:launchSpeedMode]) {
+            NSLog(@"-speed_mode must be fast, normal or quality: %@", launchSpeedMode);
+            abort();
+        }
+        _optimizationConfig[@"speed_mode"] = launchSpeedMode;
     }
     if (_manifest == nil) {
         _manifest = E2eNewManifest(requested, _preset, _frameTargetCount, _optimizationConfig, E2eEnvironment());
@@ -254,6 +274,8 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
         @"gaussian_capacity" : @([E2ePreset capacityForPreset:preset]),
         @"sh_degree" : @3,
         @"density_strategy" : @"mcmc",
+        // Independent of the preset; togglePreset carries it over.
+        @"speed_mode" : E2eSpeedMode(_optimizationConfig),
     } mutableCopy];
 }
 
@@ -408,7 +430,9 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     [self setTitle:[NSString stringWithFormat:@"Preset: %@", _preset.uppercaseString] ofButton:_presetButton];
     [self setTitle:[NSString stringWithFormat:@"Extract frames: %ld", (long)_frameTargetCount]
           ofButton:_frameTargetButton];
-    [self setTitle:[NSString stringWithFormat:@"3DGS %@it %ldk SH%@ %@",
+    // Speed mode first, so a truncated label still shows it.
+    [self setTitle:[NSString stringWithFormat:@"3DGS %@ %@it %ldk SH%@ %@",
+                                              E2eSpeedMode(_optimizationConfig).uppercaseString,
                                               _optimizationConfig[@"iterations"],
                                               (long)([_optimizationConfig[@"gaussian_capacity"] integerValue] / 1000),
                                               _optimizationConfig[@"sh_degree"],
@@ -554,15 +578,17 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
 - (void)showOptimizationSettings {
     UIAlertController* alert = [UIAlertController
             alertControllerWithTitle:@"3DGS settings"
-                             message:@"Iterations, max Gaussians, SH degree (0-3), density (mcmc/fixed). Large "
-                                     @"capacities can exhaust device memory."
+                             message:@"Iterations, max Gaussians, SH degree (0-3), density (mcmc/fixed), speed "
+                                     @"mode (fast: fastest; quality: same result as without speedups; normal). "
+                                     @"Large capacities can exhaust device memory."
                       preferredStyle:UIAlertControllerStyleAlert];
-    NSArray* placeholders = @[ @"Iterations", @"Max Gaussians", @"SH degree", @"Density strategy" ];
+    NSArray* placeholders = @[ @"Iterations", @"Max Gaussians", @"SH degree", @"Density strategy", @"Speed mode" ];
     NSArray* values = @[
         [_optimizationConfig[@"iterations"] stringValue], [_optimizationConfig[@"gaussian_capacity"] stringValue],
-        [_optimizationConfig[@"sh_degree"] stringValue], _optimizationConfig[@"density_strategy"]
+        [_optimizationConfig[@"sh_degree"] stringValue], _optimizationConfig[@"density_strategy"],
+        E2eSpeedMode(_optimizationConfig)
     ];
-    for (NSUInteger index = 0; index < 4; index++) {
+    for (NSUInteger index = 0; index < 5; index++) {
         [alert addTextFieldWithConfigurationHandler:^(UITextField* field) {
             field.placeholder = placeholders[index];
             field.text = values[index];
@@ -575,10 +601,13 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
         const NSInteger capacity = alert.textFields[1].text.integerValue;
         const NSInteger sh = alert.textFields[2].text.integerValue;
         NSString* density = alert.textFields[3].text.lowercaseString;
+        NSString* speedMode = alert.textFields[4].text.lowercaseString;
         if (iterations < kMinIterations || iterations > kMaxIterations || capacity < kMinCapacity ||
             capacity > kMaxCapacity || sh < 0 || sh > 3 ||
-            !([density isEqualToString:@"mcmc"] || [density isEqualToString:@"fixed"])) {
-            [self alert:@"Invalid" message:@"Iterations 1-100000, Gaussians 10000-2000000, SH 0-3, mcmc|fixed"];
+            !([density isEqualToString:@"mcmc"] || [density isEqualToString:@"fixed"]) ||
+            ![E2eSpeedModes() containsObject:speedMode]) {
+            [self alert:@"Invalid"
+                message:@"Iterations 1-100000, Gaussians 10000-2000000, SH 0-3, mcmc|fixed, fast|normal|quality"];
             return;
         }
         self->_optimizationConfig = [@{
@@ -586,6 +615,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
             @"gaussian_capacity" : @(capacity),
             @"sh_degree" : @(sh),
             @"density_strategy" : density,
+            @"speed_mode" : speedMode,
         } mutableCopy];
         [self persistPendingConfiguration];
         [self refresh];
@@ -1176,6 +1206,7 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
     request.gaussian_capacity = static_cast<uint32_t>([_optimizationConfig[@"gaussian_capacity"] integerValue]);
     request.sh_degree = static_cast<uint32_t>([_optimizationConfig[@"sh_degree"] integerValue]);
     request.density_strategy = Std(_optimizationConfig[@"density_strategy"]);
+    request.speed_mode = Std(E2eSpeedMode(_optimizationConfig));
     request.full_image_ssim = E2ePreset.fullImageSsim;
     request.mcmc_clone_offset = E2ePreset.mcmcCloneOffset;
     request.mcmc_gradient_sampling = E2ePreset.mcmcGradientSampling;

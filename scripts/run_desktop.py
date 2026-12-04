@@ -99,8 +99,11 @@ def method_command(method: str, args: argparse.Namespace, config: dict, scene: s
         values = {"dataset_root": root, "scene": scene, "image_dir": image_dir,
                   "iterations": str(iterations), "seed": str(seed),
                   "output": str(run_dir)}
+        # Extra tokens go last: the trainer parses left to right, so a repeated
+        # option (e.g. --adam-moments) overrides the preset value.
         return [str(args.executable)] + [
-            argument.format(**values) for argument in config["desktop"]["arguments"]]
+            argument.format(**values) for argument in config["desktop"]["arguments"]
+        ] + list(args.extra_arg)
     if method == "vksplat":
         return [sys.executable, "scripts/benchmark_vksplat.py",
                 "--dataset-root", root, "--scene", scene, "--image-dir", image_dir,
@@ -149,6 +152,10 @@ def main() -> None:
                         help="wait for a cool GPU before each run")
     parser.add_argument("--no-lpips", action="store_true",
                         help="skip LPIPS (no torch download)")
+    parser.add_argument("--extra-arg", action="append", default=[], metavar="ARG",
+                        help="append a raw Cross3DGS trainer argument token "
+                             "(repeatable; recorded in summary.json), e.g. "
+                             "--extra-arg=--exact-tile-cull")
     args = parser.parse_args()
 
     config = json.loads(args.config.read_text(encoding="utf-8"))
@@ -213,6 +220,7 @@ def main() -> None:
         "config": str(args.config),
         "iterations": iterations,
         "seeds": args.seeds,
+        "extra_args": args.extra_arg,
         "host": platform.platform(),
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "runs": runs,

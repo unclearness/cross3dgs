@@ -5,7 +5,7 @@
 # from that:
 #
 #   cmake -S ios -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS \
-#         -DCROSS_3DGS_IOS_TEAM=<team id>
+#         -DCROSS_3DGS_IOS_TEAM=<team id> [-DCROSS_3DGS_IOS_BUNDLE_ID=<id>]
 #   cmake --build build-ios --config Release -- -allowProvisioningUpdates
 #
 # See ios/README.md for signing, install, launch, and artifact retrieval.
@@ -110,13 +110,18 @@ if(CROSS_3DGS_IOS_BUNDLE_DATASET)
 endif()
 
 set(CROSS_3DGS_IOS_TEAM "" CACHE STRING "Apple Development team id for code signing")
+# A free personal team cannot register a bundle id another team already
+# holds; pick your own (e.g. com.<you>.cross3dgs) when signing fails with
+# "not available". The e2e app appends ".e2e".
+set(CROSS_3DGS_IOS_BUNDLE_ID "org.unclearness.cross3dgs" CACHE STRING
+    "Bundle identifier of the training app")
 option(CROSS_3DGS_IOS_INCREASED_MEMORY_LIMIT
     "Sign with com.apple.developer.kernel.increased-memory-limit" ON)
 
 set_target_properties(cross3dgs_ios PROPERTIES
     OUTPUT_NAME "cross3dgs"
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/app/Info.plist.in"
-    XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "org.unclearness.cross3dgs"
+    XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${CROSS_3DGS_IOS_BUNDLE_ID}"
     XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1"
     XCODE_ATTRIBUTE_CLANG_ENABLE_OBJC_ARC "YES"
     XCODE_ATTRIBUTE_CODE_SIGN_STYLE "Automatic"
@@ -181,7 +186,7 @@ if(CROSS_3DGS_IOS_SFM_LIBRARY)
     set_target_properties(cross3dgs_e2e_ios PROPERTIES
         OUTPUT_NAME "cross3dgs_e2e"
         MACOSX_BUNDLE_INFO_PLIST "${_e2e_dir}/Info.plist.in"
-        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "org.unclearness.cross3dgs.e2e"
+        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${CROSS_3DGS_IOS_BUNDLE_ID}.e2e"
         XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1"
         XCODE_ATTRIBUTE_CLANG_ENABLE_OBJC_ARC "YES"
         XCODE_ATTRIBUTE_CODE_SIGN_STYLE "Automatic"

@@ -1,5 +1,6 @@
 #include "shaders.h"
 
+#include <stdexcept>
 #include <utility>
 
 namespace cross3dgs::detail {
@@ -409,6 +410,112 @@ void main(){uint lx=gl_LocalInvocationID.x,ly=gl_LocalInvocationID.y;
  }
  source=Replace(std::move(source),"L1_WEIGHT",std::to_string(l1_weight));
  return Replace(std::move(source),"SSIM_WEIGHT",std::to_string(ssim_weight));
+}
+
+std::string TileSsimLossShader(float l1_weight, float ssim_weight,
+                               bool byte_targets, bool stream_target,
+                               size_t target_pixels) {
+ // PennyGS-style tile SSIM: non-overlapping 16x16 uniform windows on a grid
+ // whose origin shifts every step, one workgroup per window. L1 and SSIM
+ // values and gradients are computed in this single pass (no halo, no
+ // intermediate SSIM map). Window statistics are population moments; with
+ // A1=2mx*my+C1, A2=2sxy+C2, B1=mx^2+my^2+C1, B2=sx^2+sy^2+C2, S=A1A2/(B1B2):
+ //   dS/dx_i = (2S/N) (my/A1 + (y_i-my)/A2 - mx/B1 - (x_i-mx)/B2).
+ // Each window's SSIM is weighted by its valid pixel count N, so the loss is
+ // ssim_weight * (1 - pixel-mean SSIM) like the full-image Gaussian SSIM.
+ std::string source=ApplyTargetStorage(R"(#version 450
+layout(local_size_x=16,local_size_y=16) in;
+layout(std430,binding=0) readonly buffer CameraBlock {mat4 w;vec4 i;uvec4 dims;uvec4 state;} camera;
+layout(std430,binding=1) readonly buffer Color {vec4 value[];} color;
+layout(std430,binding=2) readonly TARGET_STORAGE_DECL
+layout(std430,binding=3) writeonly buffer PixelGrad {vec4 value[];} pixel_grad;
+layout(std430,binding=4) writeonly buffer Loss {float value[];} loss_value;
+layout(std430,binding=5) readonly buffer OptimizerMeta {uvec4 value;} meta;
+TARGET_FETCH_DEFINE
+shared vec4 reduce_a[256];
+shared vec4 reduce_b[256];
+shared vec4 reduce_c[256];
+shared vec4 reduce_d[256];
+uint hash32(uint x){x^=x>>16u;x*=0x7feb352du;x^=x>>15u;x*=0x846ca68bu;return x^(x>>16u);}
+void main(){
+ uint lane=gl_LocalInvocationID.y*16u+gl_LocalInvocationID.x;
+ uint width=camera.dims.z,height=camera.dims.w,view=camera.state.y;
+ uint shift=hash32(meta.value.x*0x9e3779b9u+0x632be5abu);
+ int gx=int(gl_WorkGroupID.x*16u+gl_LocalInvocationID.x)-int(shift&15u);
+ int gy=int(gl_WorkGroupID.y*16u+gl_LocalInvocationID.y)-int((shift>>4u)&15u);
+ bool valid=gx>=0&&gy>=0&&gx<int(width)&&gy<int(height);
+ uint index=valid?uint(gy)*width+uint(gx):0u;
+ vec3 x=vec3(0.0),y=vec3(0.0);
+ if(valid){x=color.value[index].xyz;y=TARGET_FETCH(view*width*height+index).xyz;}
+ float n=valid?1.0:0.0;
+ // Per-channel window sums: x and valid count, y, x^2, y^2; then x*y.
+ reduce_a[lane]=vec4(x,n);
+ reduce_b[lane]=vec4(y,0.0);
+ reduce_c[lane]=vec4(x*x,0.0);
+ reduce_d[lane]=vec4(y*y,0.0);
+ barrier();
+ for(uint s=128u;s>0u;s>>=1u){
+  if(lane<s){reduce_a[lane]+=reduce_a[lane+s];reduce_b[lane]+=reduce_b[lane+s];
+   reduce_c[lane]+=reduce_c[lane+s];reduce_d[lane]+=reduce_d[lane+s];}
+  barrier();}
+ vec4 sum_x=reduce_a[0];vec3 sum_y=reduce_b[0].xyz;
+ vec3 sum_xx=reduce_c[0].xyz,sum_yy=reduce_d[0].xyz;
+ barrier();
+ reduce_a[lane]=vec4(x*y,0.0);
+ barrier();
+ for(uint s=128u;s>0u;s>>=1u){if(lane<s)reduce_a[lane]+=reduce_a[lane+s];barrier();}
+ vec3 sum_xy=reduce_a[0].xyz;
+ float count=sum_x.w;
+ if(!valid||count<1.0) return;
+ vec3 mx=sum_x.xyz/count,my=sum_y/count;
+ vec3 vx=max(sum_xx/count-mx*mx,vec3(0.0)),vy=max(sum_yy/count-my*my,vec3(0.0));
+ vec3 cxy=sum_xy/count-mx*my;
+ vec3 a1=2.0*mx*my+0.0001,a2=2.0*cxy+0.0009;
+ vec3 b1=mx*mx+my*my+0.0001,b2=vx+vy+0.0009;
+ vec3 s=a1*a2/(b1*b2);
+ vec3 ds=2.0*s*(my/a1+(y-my)/a2-mx/b1-(x-mx)/b2);
+ float pixels=float(width)*float(height);
+ vec3 gradient=sign(x-y)*(L1_WEIGHT/(pixels*3.0))-ds*(SSIM_WEIGHT/(3.0*pixels));
+ pixel_grad.value[index]=vec4(gradient,0.0);
+ loss_value.value[index]=L1_WEIGHT*(abs(x.x-y.x)+abs(x.y-y.y)+abs(x.z-y.z))/3.0+
+   SSIM_WEIGHT*(1.0-(s.x+s.y+s.z)/3.0);
+})", byte_targets, stream_target, target_pixels);
+ source=Replace(std::move(source),"L1_WEIGHT",std::to_string(l1_weight));
+ return Replace(std::move(source),"SSIM_WEIGHT",std::to_string(ssim_weight));
+}
+
+std::string ApplyStridedTargetFetch(std::string source) {
+ // Strided pixel sampling renders a half-resolution view whose pixel (u,v)
+ // is the full-resolution pixel (2u+ox, 2v+oy). camera.state.w carries
+ // W0 | H0<<15 | ox<<30 | oy<<31 (0 = not strided), so the half-resolution
+ // linear target index is remapped to the full-resolution target here.
+ const std::string remap = R"(uint strided_target_index(uint i){
+ uint code=camera.state.w;if(code==0u)return i;
+ uint w=camera.dims.z,h=camera.dims.w,full_w=code&0x7fffu,full_h=(code>>15u)&0x7fffu;
+ uint v=i/(w*h),p=i-v*(w*h),py=p/w,px=p-py*w;
+ return v*full_w*full_h+(2u*py+((code>>31u)&1u))*full_w+2u*px+((code>>30u)&1u);
+}
+)";
+ // Resident: "...target.value[i]...". Streamed (one full-resolution view
+ // uploaded per step): "...target.value[((i)%Pu)]..."; the remap keeps the
+ // view term, which the modulo then drops, so the same wrapper applies.
+ const std::string head="#define TARGET_FETCH(i) ";
+ const size_t at=source.find(head);
+ if (at==std::string::npos)
+  throw std::logic_error("strided target fetch: no TARGET_FETCH define");
+ const size_t end=source.find('\n',at);
+ std::string line=source.substr(at,end==std::string::npos?std::string::npos:end-at);
+ const std::string resident="target.value[i]",streamed="target.value[((i)%";
+ if (line.find(resident)!=std::string::npos) {
+  line=Replace(std::move(line),resident,"target.value[strided_target_index(uint(i))]");
+ } else if (line.find(streamed)!=std::string::npos) {
+  line=Replace(std::move(line),streamed,
+               "target.value[((strided_target_index(uint(i)))%");
+ } else {
+  throw std::logic_error("strided target fetch: unknown TARGET_FETCH form");
+ }
+ source.replace(at,end==std::string::npos?std::string::npos:end-at,remap+line);
+ return source;
 }
 
 

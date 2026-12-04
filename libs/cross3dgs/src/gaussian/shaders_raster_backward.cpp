@@ -9,7 +9,9 @@ std::string RasterBackwardShader(uint32_t tile_capacity,
                                  bool external_pixel_gradient,
                                  bool byte_targets,
                                  bool stream_target,
-                                 size_t target_pixels) {
+                                 size_t target_pixels,
+                                 uint32_t chunk_size,
+                                 uint32_t max_subgroups) {
     std::string source = R"(#version 450
 ATOMIC_SUPPORT
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -145,6 +147,150 @@ void main() {
         }
     }
 })";
+    if (chunk_size > 0) {
+        // Chunked variant: splat data for CHUNK splats is staged in shared
+        // memory once per tile (instead of one global load per thread), and
+        // the per-subgroup partials are reduced across the workgroup before
+        // one atomic per splat component (instead of one per subgroup).
+        const std::string loop_head =
+                "    uint subgroup_terminal=subgroupMax(thread_terminal);\n";
+        const size_t loop_pos = source.find(loop_head);
+        if (loop_pos == std::string::npos ||
+            source.find("void main() {") == std::string::npos) {
+            throw std::logic_error("chunked raster backward: anchor not found");
+        }
+        source = source.substr(0, loop_pos) + loop_head + R"(
+    uint sg=gl_SubgroupID;
+    if(gl_LocalInvocationIndex==0u) chunk_terminal=0u;
+    barrier();
+    if(subgroupElect()) atomicMax(chunk_terminal,subgroup_terminal);
+    barrier();
+    uint chunk_end=chunk_terminal;
+    while(chunk_end>0u) {
+        uint chunk_count=min(CHUNK,chunk_end);
+        uint chunk_begin=chunk_end-chunk_count;
+        barrier();
+        if(lane<chunk_count) {
+            uint i=chunk_begin+lane;
+            uint id=tile_ids.value[tile_offset+i];
+            chunk_id[lane]=id;
+            chunk_mask[lane]=tile_masks.value[tile_offset+i];
+            chunk_conic[lane]=conic_opacity.value[id];
+            chunk_center[lane]=projected.value[id].xy;
+            chunk_rgb[lane]=rgb.value[id].xyz;
+        }
+        barrier();
+        for(uint k=chunk_count;k>0u;k--) {
+            uint c=k-1u;
+            uint i=chunk_begin+c;
+            vec4 sum_projected=vec4(0.0);
+            vec4 sum_conic=vec4(0.0);
+            vec4 sum_rgb=vec4(0.0);
+            if(i<subgroup_terminal) {
+                uint mask=chunk_mask[c];
+                bool lane_active=false;
+                for(uint p=0u;p<2u;p++) {
+                    uint subtile=(pixels[p].y&15u)/4u*4u+(pixels[p].x&15u)/4u;
+                    lane_active=lane_active ||
+                        (i<terminals[p] && (mask&(1u<<subtile))!=0u);
+                }
+                if(subgroupAny(lane_active)) {
+                    vec4 local_projected=vec4(0.0);
+                    vec4 local_conic=vec4(0.0);
+                    vec4 local_rgb=vec4(0.0);
+                    vec3 splat_rgb=chunk_rgb[c];
+                    vec4 conic_value=chunk_conic[c];
+                    vec3 conic=conic_value.xyz;
+                    vec2 center=chunk_center[c];
+                    for(uint p=0u;p<2u;p++) {
+                        uint pixel_x=pixels[p].x;
+                        uint pixel_y=pixels[p].y;
+                        uint subtile=(pixel_y&15u)/4u*4u+(pixel_x&15u)/4u;
+                        if(i<terminals[p] && (mask&(1u<<subtile))!=0u) {
+                            vec2 d=vec2(pixel_x,pixel_y)-center;
+                            float power=-0.5*(conic.x*d.x*d.x+
+                                2.0*conic.y*d.x*d.y+conic.z*d.y*d.y);
+                            if(power<=0.0) {
+                                float exponential=exp(power);
+                                float raw_alpha=conic_value.w*exponential;
+                                float alpha=min(0.999,raw_alpha);
+                                if(alpha>=0.00392156862745) {
+                                    float one_minus=1.0-alpha;
+                                    float transmittance_before=
+                                        transmittance_after[p]/one_minus;
+                                    local_rgb.xyz+=d_colors[p]*
+                                        (transmittance_before*alpha);
+                                    float d_alpha=dot(d_colors[p],
+                                        transmittance_before*splat_rgb-
+                                        accumulated_after[p]/one_minus);
+                                    if(raw_alpha<0.999) {
+                                        float d_power=d_alpha*alpha;
+                                        local_projected.xy+=d_power*vec2(
+                                                conic.x*d.x+conic.y*d.y,
+                                                conic.y*d.x+conic.z*d.y);
+                                        local_conic+=vec4(
+                                                d_power*(-0.5*d.x*d.x),
+                                                d_power*(-d.x*d.y),
+                                                d_power*(-0.5*d.y*d.y),
+                                                d_alpha*exponential);
+                                    }
+                                    accumulated_after[p]+=
+                                        transmittance_before*alpha*splat_rgb;
+                                    transmittance_after[p]=transmittance_before;
+                                }
+                            }
+                        }
+                    }
+                    sum_projected=subgroupAdd(local_projected);
+                    sum_conic=subgroupAdd(local_conic);
+                    sum_rgb=subgroupAdd(local_rgb);
+                }
+            }
+            if(subgroupElect()) {
+                uint base=(sg*CHUNK+c)*9u;
+                chunk_partial[base+0u]=sum_projected.x;
+                chunk_partial[base+1u]=sum_projected.y;
+                chunk_partial[base+2u]=sum_conic.x;
+                chunk_partial[base+3u]=sum_conic.y;
+                chunk_partial[base+4u]=sum_conic.z;
+                chunk_partial[base+5u]=sum_conic.w;
+                chunk_partial[base+6u]=sum_rgb.x;
+                chunk_partial[base+7u]=sum_rgb.y;
+                chunk_partial[base+8u]=sum_rgb.z;
+            }
+        }
+        barrier();
+        for(uint t=lane;t<chunk_count*9u;t+=128u) {
+            uint c=t/9u, j=t-c*9u;
+            float total=0.0;
+            for(uint g=0u;g<gl_NumSubgroups;g++)
+                total+=chunk_partial[(g*CHUNK+c)*9u+j];
+            uint id=chunk_id[c];
+            if(j==0u) ATOMIC_ADD(projected_grad.value[id].x,total)
+            else if(j==1u) ATOMIC_ADD(projected_grad.value[id].y,total)
+            else if(j==2u) ATOMIC_ADD(conic_grad.value[id].x,total)
+            else if(j==3u) ATOMIC_ADD(conic_grad.value[id].y,total)
+            else if(j==4u) ATOMIC_ADD(conic_grad.value[id].z,total)
+            else if(j==5u) ATOMIC_ADD(conic_grad.value[id].w,total)
+            else if(j==6u) ATOMIC_ADD(rgb_grad.value[id].x,total)
+            else if(j==7u) ATOMIC_ADD(rgb_grad.value[id].y,total)
+            else ATOMIC_ADD(rgb_grad.value[id].z,total)
+        }
+        chunk_end=chunk_begin;
+    }
+})";
+        source = Replace(std::move(source), "void main() {",
+                         "#define CHUNK " + std::to_string(chunk_size) + "u\n"
+                         "#define MAX_SUBGROUPS " + std::to_string(max_subgroups) + "u\n"
+                         "shared uint chunk_terminal;\n"
+                         "shared uint chunk_id[CHUNK];\n"
+                         "shared uint chunk_mask[CHUNK];\n"
+                         "shared vec4 chunk_conic[CHUNK];\n"
+                         "shared vec2 chunk_center[CHUNK];\n"
+                         "shared vec3 chunk_rgb[CHUNK];\n"
+                         "shared float chunk_partial[MAX_SUBGROUPS*CHUNK*9u];\n"
+                         "void main() {");
+    }
     source=ApplyTargetStorage(std::move(source),
                               byte_targets && !external_pixel_gradient,
                               stream_target && !external_pixel_gradient,

@@ -198,6 +198,19 @@ detail::GaussianBuildOptions GaussianForwardProgram::Impl::selectSchedule(
                             ? "u32_cas"
                             : "native_atomic";
         }
+        // A chunk request selects the chunked pixel-stream tuple, so the
+        // ledger (e.g. HC-ATOMIC-SCATTER-QCOM-01) decides whether it may run.
+        if (input_config.chunked_raster_backward != 0 &&
+            !input_config.atomic_free_exact_backward) {
+            if (selected.work_assignment != "pixel_stream_subgroup" &&
+                selected.work_assignment != "pixel_stream_chunked") {
+                throw std::invalid_argument(
+                        "chunked_raster_backward applies only to the "
+                        "pixel-stream subgroup raster backward; selected " +
+                        selected.work_assignment);
+            }
+            selected.work_assignment = "pixel_stream_chunked";
+        }
         if (input_config.fenced_execution) {
             selected.submission = "per_pass_fenced";
         }
@@ -223,6 +236,21 @@ detail::GaussianBuildOptions GaussianForwardProgram::Impl::selectSchedule(
         }
         if (input_config.unsafe_force_subgroup_radix) {
             selected.radix = "subgroup_dependent";
+        }
+        if (input_config.prefer_chunked_raster_backward &&
+            input_config.chunked_raster_backward == 0 &&
+            selected.work_assignment == "pixel_stream_subgroup" &&
+            selected.global_merge == "u32_cas") {
+            ScheduleCandidateFields chunked = selected;
+            chunked.work_assignment = "pixel_stream_chunked";
+            const std::string chunked_id = ScheduleCandidateId(chunked);
+            const bool accepted = std::any_of(
+                    schedule_ledger.candidates.begin(),
+                    schedule_ledger.candidates.end(), [&](const auto& candidate) {
+                        return candidate.candidate_id == chunked_id &&
+                               candidate.accepted;
+                    });
+            if (accepted) selected = chunked;
         }
         selected_candidate_id = ScheduleCandidateId(selected);
         const auto selected_record = std::find_if(
@@ -251,8 +279,16 @@ detail::GaussianBuildOptions GaussianForwardProgram::Impl::selectSchedule(
         // accepted tuple is selected above; they are not a second selector.
         config.atomic_free_exact_backward =
                 selected.global_merge == "gaussian_major_fixed_reduce";
+        const bool chunked_assignment =
+                selected.work_assignment == "pixel_stream_chunked";
         config.force_pixel_subgroup_backward =
-                selected.work_assignment == "pixel_stream_subgroup";
+                selected.work_assignment == "pixel_stream_subgroup" ||
+                chunked_assignment;
+        config.chunked_raster_backward =
+                !chunked_assignment ? 0u
+                : input_config.chunked_raster_backward != 0
+                        ? input_config.chunked_raster_backward
+                        : kChunkedBackwardDefaultChunk;
         config.force_per_splat_backward = selected.work_assignment == "per_splat";
         config.force_tiled_backward = selected.work_assignment == "tiled_8x8";
         config.force_cas_scatter_backward = selected.global_merge == "u32_cas";
@@ -265,6 +301,20 @@ detail::GaussianBuildOptions GaussianForwardProgram::Impl::selectSchedule(
     // The ledger constraint catalog encodes the Adreno submission,
     // target, and radix restrictions. Do not repeat those vendor rules
     // here: the selected tuple is the sole source of executable flags.
+    if (config.exact_tile_cull && config.atomic_free_exact_backward) {
+        throw std::runtime_error(
+                "exact_tile_cull is incompatible with the atomic-free exact "
+                "backward (its pair addressing assumes the full tile rectangle)");
+    }
+    if (config.pixel_stride != 1 &&
+        (config.pixel_stride != 2 || config.resident_view_capacity == 0 ||
+         config.ssim_weight <= 0.0f ||
+         config.stochastic_backward_samples != 0 || config.enable_igs ||
+         config.enable_mip3d_filter || config.atomic_free_exact_backward)) {
+        throw std::runtime_error(
+                "pixel_stride 2 requires the resident view atlas, the SSIM "
+                "loss path, and no IGS/Mip3D/stochastic/atomic-free backward");
+    }
     use_fenced_execution =
             config.fenced_execution && !config.unsafe_force_batched_submission;
     const bool adreno_camera_workaround = program.deviceCaps().vendor_id == 0x5143;
@@ -291,6 +341,14 @@ detail::GaussianBuildOptions GaussianForwardProgram::Impl::selectSchedule(
             !config.igs_multistep_update && !config.force_split_projection_optimizer &&
             program.deviceCaps().max_storage_buffer_bindings >=
                     (gradient_accumulator ? 26u : 25u);
+    // Modes 1/2 need the fused pass; mode 3 (SH-rest only) is also gated in
+    // the split Adam passes (not with multi-step updates).
+    if (config.sparse_adam && !fuse_projection_optimizer &&
+        (config.sparse_adam != 3 || config.igs_multistep_update)) {
+        throw std::runtime_error(
+                "sparse_adam modes 1/2 are implemented only in the fused "
+                "projection+Adam pass, which this device/config does not use");
+    }
     // Same limits as the ledger rule HC-SUBGROUP-TILED-01.
     const bool tiled_capable =
             program.deviceCaps().subgroup_size >= kTiledBackwardMinSubgroupSize &&
@@ -315,6 +373,32 @@ detail::GaussianBuildOptions GaussianForwardProgram::Impl::selectSchedule(
             config.atomic_free_exact_backward && config.force_per_splat_backward;
     const bool use_native_float_atomic_add = program.deviceCaps().float32_atomic_add &&
                                              !config.force_cas_scatter_backward;
+    if (config.chunked_raster_backward != 0) {
+        const uint32_t chunk = config.chunked_raster_backward;
+        if (chunk > 32 || (chunk & (chunk - 1)) != 0) {
+            throw std::invalid_argument(
+                    "chunked_raster_backward must be a power of two <= 32");
+        }
+        const bool pixel_stream_backward =
+                config.enable_backward && config.stochastic_backward_samples == 0 &&
+                !config.atomic_free_exact_backward && !use_tiled_backward &&
+                !use_per_splat_backward;
+        if (!pixel_stream_backward) {
+            throw std::invalid_argument(
+                    "chunked_raster_backward applies only to the pixel-stream "
+                    "subgroup raster backward (raster_l1_backward)");
+        }
+        const uint32_t lanes = program.deviceCaps().min_subgroup_size != 0
+                ? program.deviceCaps().min_subgroup_size
+                : program.deviceCaps().subgroup_size;
+        if (lanes < kChunkedBackwardMinSubgroupSize ||
+            ChunkedBackwardSharedBytes(lanes, chunk) >
+                    program.deviceCaps().max_shared_memory) {
+            throw std::runtime_error(
+                    "chunked_raster_backward needs subgroups >= 4 lanes and "
+                    "its shared partial buffer within max_shared_memory");
+        }
+    }
     schedule_ir.vendor_id = program.deviceCaps().vendor_id;
     schedule_ir.device_id = program.deviceCaps().device_id;
     schedule_ir.subgroup_size = program.deviceCaps().subgroup_size;
@@ -344,7 +428,10 @@ detail::GaussianBuildOptions GaussianForwardProgram::Impl::selectSchedule(
         schedule_ir.backward_global_merge =
                 use_native_float_atomic_add ? "native_atomic" : "u32_cas";
     } else if (config.enable_backward && config.stochastic_backward_samples == 0) {
-        schedule_ir.backward_work_assignment = "pixel_stream_subgroup";
+        schedule_ir.backward_work_assignment = config.chunked_raster_backward != 0
+                                                       ? "pixel_stream_chunked"
+                                                       : "pixel_stream_subgroup";
+        schedule_ir.backward_chunk_size = config.chunked_raster_backward;
         schedule_ir.backward_global_merge =
                 use_native_float_atomic_add ? "native_atomic" : "u32_cas";
     } else if (config.stochastic_backward_samples != 0) {

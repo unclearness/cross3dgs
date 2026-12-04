@@ -1,6 +1,7 @@
 #include "program_impl.h"
 #include "shaders.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace cross3dgs {
@@ -9,7 +10,12 @@ using namespace detail;
 void GaussianForwardProgram::Impl::addGradientClear(bool fuse_projection_optimizer) {
     std::vector<gpu::BufferVariable> clear_buffers{projected_grad, conic_grad, rgb_grad,
                                                    loss_value};
-    if (!fuse_projection_optimizer) {
+    // The split projection backward overwrites ('=') every parameter gradient
+    // of each active Gaussian (all 12 SH-rest vec4 included) before the Adam
+    // passes read them, and Adam only visits active Gaussians, so clearing
+    // them here is redundant (~256 B/Gaussian of fill per step). Multi-step
+    // updates accumulate ('+=') and still need the clear.
+    if (!fuse_projection_optimizer && config.igs_multistep_update) {
         clear_buffers.insert(
                 clear_buffers.end(),
                 {means_grad, scale_grad, rotation_grad, sh_grad, sh_rest_grad});
@@ -41,6 +47,13 @@ void GaussianForwardProgram::Impl::addBackwardPasses(
     const bool use_per_splat_pair_backward = options.use_per_splat_pair_backward;
     const bool use_native_float_atomic_add = options.use_native_float_atomic_add;
     const uint32_t pixel_count = config.width * config.height;
+    // Chunked raster backward (128-lane workgroups): size the shared partial
+    // buffer for the smallest subgroup the device may launch.
+    const uint32_t chunk_lanes = program.deviceCaps().min_subgroup_size != 0
+                                         ? program.deviceCaps().min_subgroup_size
+                                         : program.deviceCaps().subgroup_size;
+    // Same sizing as the ledger rule HC-SUBGROUP-CHUNKED-01.
+    const uint32_t chunk_max_subgroups = ChunkedBackwardMaxSubgroups(chunk_lanes);
     // Zero the gradient/loss buffers with vkCmdFillBuffer rather than a
     // large trivial memset dispatch. The scatter backward accumulates
     // into projected/conic/rgb grad, so those and the per-pixel loss
@@ -51,16 +64,46 @@ void GaussianForwardProgram::Impl::addBackwardPasses(
     if (config.stochastic_backward_samples == 0) {
         uint32_t ssim_dispatch_z = 1u;
         if (adreno_ssim_channel_split) ssim_dispatch_z = 3u;
-        if (config.ssim_weight > 0.0f) {
+        const auto strided = [&](std::string source) {
+            return config.pixel_stride == 2
+                           ? ApplyStridedTargetFetch(std::move(source))
+                           : source;
+        };
+        if (config.ssim_weight > 0.0f && config.tile_ssim) {
+            program.addPass(
+                    {"tile_ssim_loss",
+                     strided(TileSsimLossShader(config.l1_weight, config.ssim_weight,
+                                                config.byte_targets,
+                                                stream_resident_target,
+                                                target_pixels)),
+                     {camera, color, target, pixel_grad, loss_value, optimizer_meta},
+                     {{camera, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
+                      {color, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
+                      {target, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
+                      {pixel_grad,
+                       gpu::PipelineStage::Compute,
+                       gpu::AccessMode::Write,
+                       {}},
+                      {loss_value,
+                       gpu::PipelineStage::Compute,
+                       gpu::AccessMode::Write,
+                       {}},
+                      {optimizer_meta,
+                       gpu::PipelineStage::Compute,
+                       gpu::AccessMode::Read,
+                       {}}},
+                     gpu::DispatchDesc::Direct((config.width + 15) / 16 + 1,
+                                               (config.height + 15) / 16 + 1, 1)});
+        } else if (config.ssim_weight > 0.0f) {
             program.addPass(
                     {"ssim_forward",
-                     adreno_ssim_channel_split
+                     strided(adreno_ssim_channel_split
                              ? AdrenoSeparableSsimForwardShader(config.byte_targets,
                                                                 stream_resident_target,
                                                                 target_pixels, true)
                              : LegacySeparableSsimForwardShader(config.byte_targets,
                                                                 stream_resident_target,
-                                                                target_pixels),
+                                                                target_pixels)),
                      {camera, color, target, ssim_map, optimizer_meta},
                      {{camera, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
                       {color, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
@@ -78,7 +121,7 @@ void GaussianForwardProgram::Impl::addBackwardPasses(
                                                ssim_dispatch_z)});
             program.addPass(
                     {"ssim_backward",
-                     adreno_ssim_channel_split
+                     strided(adreno_ssim_channel_split
                              ? AdrenoSeparableSsimBackwardShader(
                                        config.l1_weight, config.ssim_weight,
                                        config.byte_targets, stream_resident_target,
@@ -86,7 +129,7 @@ void GaussianForwardProgram::Impl::addBackwardPasses(
                              : LegacySeparableSsimBackwardShader(
                                        config.l1_weight, config.ssim_weight,
                                        config.byte_targets, stream_resident_target,
-                                       target_pixels, config.full_image_ssim),
+                                       target_pixels, config.full_image_ssim)),
                      {camera, color, target, ssim_map, pixel_grad, loss_value,
                       optimizer_meta},
                      {{camera, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},
@@ -268,7 +311,9 @@ void GaussianForwardProgram::Impl::addBackwardPasses(
                                        config.tile_bin_capacity,
                                        use_native_float_atomic_add,
                                        config.ssim_weight > 0.0f, config.byte_targets,
-                                       stream_resident_target, target_pixels),
+                                       stream_resident_target, target_pixels,
+                                       config.chunked_raster_backward,
+                                       chunk_max_subgroups),
                      {camera, projected, conic_opacity, rgb, tile_counts, tile_ids,
                       color, backward_target, projected_grad, conic_grad, rgb_grad,
                       loss_value, optimizer_meta, tile_masks, tile_offsets,

@@ -41,6 +41,9 @@ struct TrainingRequest {
     bool full_image_ssim = true;
     float mcmc_clone_offset = 0.5f;
     float mcmc_gradient_sampling = 1.5f;
+    // quality | normal | fast (cross3dgs/speed_mode.h); its bundle is added
+    // on top of the fields above (BF16 SR moments override fp32).
+    std::string speed_mode = "fast";
 };
 
 struct EngineCallbacks {

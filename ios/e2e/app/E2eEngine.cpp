@@ -23,6 +23,7 @@
 #include "cross3dgs/gaussian_state.h"
 #include "cross3dgs/gpu/gpu_program.h"
 #include "cross3dgs/orbit_view.h"
+#include "cross3dgs/speed_mode.h"
 
 // android/app/src/main/cpp/device_caps.cpp (platform-neutral Vulkan probe;
 // the namespace name is historical).
@@ -237,6 +238,13 @@ RunResult RunTraining(const TrainingRequest& request) {
     double preview_readback_show_host_seconds = 0.0;
     double final_state_readback_seconds = 0.0;
     const auto training_start = Clock::now();
+    const auto speed_mode = cross3dgs::ParseSpeedMode(request.speed_mode)
+                                    .value_or(cross3dgs::kDefaultSpeedMode);
+    const cross3dgs::SpeedModeSettings mode =
+            cross3dgs::SpeedModeSettingsFor(speed_mode);
+    const std::string effective_moments =
+            mode.bf16_stochastic_moments ? std::string("bf16sr")
+                                         : request.adam_moments;
     {
         NotifyLog("Building Vulkan training pipelines");
         const auto pipeline_setup_start = Clock::now();
@@ -262,9 +270,16 @@ RunResult RunTraining(const TrainingRequest& request) {
                  .enable_mcmc = enable_mcmc,
                  .mcmc_clone_offset = request.mcmc_clone_offset,
                  .mcmc_gradient_sampling = request.mcmc_gradient_sampling,
+                 .exact_tile_cull = mode.exact_tile_cull,
+                 .tile_ssim = mode.tile_ssim,
+                 .pixel_stride = mode.pixel_stride,
                  .scale_regularizer = enable_mcmc ? 0.01f : 0.0f,
                  .opacity_regularizer = enable_mcmc ? 0.01f : 0.0f,
-                 .fp32_adam_moments = request.adam_moments == "fp32",
+                 .fp32_adam_moments = effective_moments == "fp32",
+                 .bf16_stochastic_rounding = mode.bf16_stochastic_moments,
+                 .sparse_adam = mode.sparse_adam,
+                 .prefer_chunked_raster_backward =
+                         mode.prefer_chunked_raster_backward,
                  .byte_targets = true},
                 context);
         {
@@ -498,7 +513,9 @@ RunResult RunTraining(const TrainingRequest& request) {
               << "  \"density_strategy\": \"" << request.density_strategy
               << "\",\n"
               << "  \"view_order\": \"" << request.view_order << "\",\n"
-              << "  \"adam_moments\": \"" << request.adam_moments << "\",\n"
+              << "  \"adam_moments\": \"" << effective_moments << "\",\n"
+              << "  \"speed_mode\": \"" << cross3dgs::SpeedModeName(speed_mode)
+              << "\",\n"
               << "  \"mcmc_clone_offset\": " << request.mcmc_clone_offset
               << ",\n"
               << "  \"mcmc_gradient_sampling\": "
@@ -694,6 +711,7 @@ bool Engine::startTraining(const TrainingRequest& request) {
          request.density_strategy != "mcmc") ||
         (request.view_order != "cyclic" && request.view_order != "random") ||
         (request.adam_moments != "bf16" && request.adam_moments != "fp32") ||
+        !cross3dgs::ParseSpeedMode(request.speed_mode) ||
         request.image_dir.empty() || request.sparse_dir.empty()) {
         return false;
     }

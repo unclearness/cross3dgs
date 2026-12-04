@@ -22,6 +22,7 @@
 #include "cross3dgs/gaussian_forward.h"
 #include "cross3dgs/gaussian_state.h"
 #include "cross3dgs/schedule_ledger.h"
+#include "cross3dgs/speed_mode.h"
 #if CROSS_3DGS_VIEWER
 #include "vk_viewer.h"
 #endif
@@ -112,6 +113,7 @@ int main(int argc, char** argv) try {
     std::string view_order = "cyclic";
     std::string adam_moments = "bf16";
     bool pass_profiling = false;
+    uint32_t pass_profiling_from = 0;
     // Decode train targets one view at a time during uploadTrainingSet
     // instead of holding every view as host floats (~2.4 GB for bicycle
     // images_4). The engine keeps its own packed copy in both target modes,
@@ -139,6 +141,13 @@ int main(int argc, char** argv) try {
     bool full_image_ssim = false;
     bool mip3d_filter = false;
     bool full_depth_sort = false;
+    uint32_t sparse_adam = 0;
+    uint32_t chunked_raster_backward = 0;
+    bool exact_tile_cull = false;
+    bool tile_ssim = false;
+    uint32_t pixel_stride = 1;
+    std::string speed_mode = "fast";
+    bool prefer_chunked_raster_backward = false;
     float mcmc_noise_lr = 500000.0f;
     uint32_t mcmc_refine_start = 500;
     uint32_t mcmc_refine_stop = 25000;
@@ -232,6 +241,10 @@ int main(int argc, char** argv) try {
         else if (argument == "--force-direct-pair-dispatch")
             force_direct_pair_dispatch = true;
         else if (argument == "--pass-profiling") pass_profiling = true;
+        else if (argument == "--pass-profiling-from") {
+            pass_profiling = true;
+            pass_profiling_from = static_cast<uint32_t>(std::stoul(value()));
+        }
         else if (argument == "--viewer") viewer = true;
         else if (argument == "--viewer-every")
             viewer_every = static_cast<uint32_t>(std::stoul(value()));
@@ -243,6 +256,16 @@ int main(int argc, char** argv) try {
         else if (argument == "--full-image-ssim") full_image_ssim = true;
         else if (argument == "--mip3d-filter") mip3d_filter = true;
         else if (argument == "--full-depth-sort") full_depth_sort = true;
+        else if (argument == "--sparse-adam") sparse_adam = 1;
+        else if (argument == "--sparse-adam-mode")
+            sparse_adam = static_cast<uint32_t>(std::stoul(value()));
+        else if (argument == "--chunked-raster-backward")
+            chunked_raster_backward = static_cast<uint32_t>(std::stoul(value()));
+        else if (argument == "--exact-tile-cull") exact_tile_cull = true;
+        else if (argument == "--tile-ssim") tile_ssim = true;
+        else if (argument == "--speed-mode") speed_mode = value();
+        else if (argument == "--pixel-stride")
+            pixel_stride = static_cast<uint32_t>(std::stoul(value()));
         else if (argument == "--mcmc-noise-lr") mcmc_noise_lr = std::stof(value());
         else if (argument == "--mcmc-refine-start")
             mcmc_refine_start = static_cast<uint32_t>(std::stoul(value()));
@@ -292,7 +315,8 @@ int main(int argc, char** argv) try {
                          "--evaluation-image-dir PATH "
                          "--output-ply PATH --sh-degree 0..3 --init-seed N "
                          "--view-order cyclic|fixed-shuffle|random|epoch-shuffle "
-                         "--adam-moments bf16|fp32 "
+                         "--adam-moments bf16|bf16sr|fp32 --sparse-adam --exact-tile-cull "
+                         "--tile-ssim --pixel-stride 1|2 --speed-mode quality|normal|fast "
                          "--input-checkpoint PATH "
                          "--ssim-weight 0..1 --full-image-ssim "
                          "--mip3d-filter --full-depth-sort "
@@ -307,7 +331,7 @@ int main(int argc, char** argv) try {
                          "--mcmc-gradient-reference F "
                          "--gaussian-capacity N --warmup N "
                          "--memory-samples-csv PATH "
-                         "--pass-profiling --viewer "
+                         "--pass-profiling --pass-profiling-from N --viewer "
                          "--viewer-every N --viewer-width N "
                          "--force-pixel-subgroup-backward "
                          "--force-per-splat-backward "
@@ -382,6 +406,24 @@ int main(int argc, char** argv) try {
                       << " gradient_non_finite=" << non_finite << '\n';
         }
     }
+    {
+        // Speed modes add their bundle on top of explicit flags
+        // (cross3dgs/speed_mode.h); recorded values below are the effective
+        // ones, so bench.json shows what ran.
+        const auto parsed_mode = cross3dgs::ParseSpeedMode(speed_mode);
+        if (!parsed_mode) {
+            throw std::invalid_argument(
+                    "--speed-mode must be quality, normal or fast");
+        }
+        const auto mode = cross3dgs::SpeedModeSettingsFor(*parsed_mode);
+        // Exact tile cull is incompatible with the atomic-free gather.
+        if (!atomic_free_backward) exact_tile_cull |= mode.exact_tile_cull;
+        prefer_chunked_raster_backward = mode.prefer_chunked_raster_backward;
+        if (mode.bf16_stochastic_moments) adam_moments = "bf16sr";
+        sparse_adam = std::max(sparse_adam, mode.sparse_adam);
+        tile_ssim |= mode.tile_ssim;
+        pixel_stride = std::max(pixel_stride, mode.pixel_stride);
+    }
     if (train_iterations > 0) {
         if (sh_degree > 3 || ssim_weight < 0.0f || ssim_weight > 1.0f ||
             (viewer && (viewer_every == 0 || viewer_width == 0)) ||
@@ -396,7 +438,7 @@ int main(int argc, char** argv) try {
             mcmc_opacity_regularizer < 0.0f ||
             (view_order != "cyclic" && view_order != "fixed-shuffle" &&
              view_order != "random" && view_order != "epoch-shuffle") ||
-            (adam_moments != "bf16" && adam_moments != "fp32") ||
+            (adam_moments != "bf16" && adam_moments != "bf16sr" && adam_moments != "fp32") ||
             (density_strategy != "fixed" && density_strategy != "mcmc" &&
              density_strategy != "igs") ||
             (mip3d_filter && density_strategy == "igs")) {
@@ -521,11 +563,19 @@ int main(int argc, char** argv) try {
                  .mcmc_opacity_decay_stop = mcmc_opacity_decay_stop,
                  .enable_mip3d_filter = mip3d_filter,
                  .full_depth_sort = full_depth_sort,
+                 .exact_tile_cull = exact_tile_cull,
+                 .tile_ssim = tile_ssim,
+                 .pixel_stride = pixel_stride,
                  .scale_regularizer = enable_mcmc
                          ? mcmc_scale_regularizer : 0.0f,
                  .opacity_regularizer = enable_mcmc
                          ? mcmc_opacity_regularizer : 0.0f,
                  .fp32_adam_moments = adam_moments == "fp32",
+                 .bf16_stochastic_rounding = adam_moments == "bf16sr",
+                 .sparse_adam = sparse_adam,
+                 .chunked_raster_backward = chunked_raster_backward,
+                 .prefer_chunked_raster_backward =
+                         prefer_chunked_raster_backward,
                  .force_split_sh_rest_storage =
                          force_split_sh_rest_storage,
                  .enable_igs = enable_igs,
@@ -618,7 +668,12 @@ int main(int argc, char** argv) try {
                         force_portable_radix_sort ||
                         force_split_projection_optimizer ||
                         force_split_sh_rest_storage ||
-                        force_direct_pair_dispatch;
+                        force_direct_pair_dispatch ||
+                        // A chunk request or a speed mode that prefers the
+                        // chunked tuple moves an accepted u32_cas selection
+                        // to pixel_stream_chunked; still checked below.
+                        chunked_raster_backward != 0 ||
+                        prefer_chunked_raster_backward;
                 const auto configured_record=std::find_if(
                         ledger.candidates.begin(),ledger.candidates.end(),
                         [&](const auto& candidate) {
@@ -703,8 +758,12 @@ int main(int argc, char** argv) try {
         uint32_t completed = 0;
         while (completed < train_iterations) {
             uint32_t batch = 1;
-            if (!pass_profiling && completed > 0 &&
-                train_iterations - completed >= 8) {
+            const bool profiling_now =
+                    pass_profiling && completed >= pass_profiling_from;
+            if (!profiling_now && completed > 0 &&
+                train_iterations - completed >= 8 &&
+                (!pass_profiling ||
+                 completed + 8 <= pass_profiling_from)) {
                 const uint32_t until_quality =
                         quality_eval_every == 0
                                 ? train_iterations - completed
@@ -730,7 +789,7 @@ int main(int argc, char** argv) try {
                         batch_start_elapsed + batch_ms / 1000.0 *
                                 double(index + 1) / double(batch));
             }
-            if (pass_profiling) {
+            if (profiling_now) {
                 const auto& timings = trainer.stats().timings;
                 if (profile_sums.empty()) {
                     for (const auto& timing : timings)
@@ -1067,6 +1126,17 @@ int main(int argc, char** argv) try {
                    << (mip3d_filter ? "true" : "false") << ",\n"
                    << "  \"full_depth_sort\": "
                    << (full_depth_sort ? "true" : "false") << ",\n"
+                   << "  \"sparse_adam\": "
+                   << sparse_adam << ",\n"
+                   << "  \"speed_mode\": \"" << speed_mode << "\",\n"
+                   << "  \"chunked_raster_backward\": "
+                   << chunked_raster_backward << ",\n"
+
+                   << "  \"exact_tile_cull\": "
+                   << (exact_tile_cull ? "true" : "false") << ",\n"
+                   << "  \"tile_ssim\": "
+                   << (tile_ssim ? "true" : "false") << ",\n"
+                   << "  \"pixel_stride\": " << pixel_stride << ",\n"
                    << "  \"density_strategy\": \"" << density_strategy
                    << "\",\n"
                    << "  \"mcmc_noise_lr\": " << mcmc_noise_lr << ",\n"
@@ -1208,6 +1278,8 @@ int main(int argc, char** argv) try {
                    << schedule.backward_global_merge << "\",\n"
                    << "    \"backward_tile_shape\": \""
                    << schedule.backward_tile_shape << "\",\n"
+                   << "    \"backward_chunk_size\": "
+                   << schedule.backward_chunk_size << ",\n"
                    << "    \"backward_selection_policy\": \""
                    << schedule.backward_selection_policy << "\",\n"
                    << "    \"schedule_candidate_id\": \""

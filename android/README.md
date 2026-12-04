@@ -74,8 +74,11 @@ adb shell am start -n org.unclearness.cross3dgs/.MainActivity `
 `views` limits the number of training views (0 = all), `training_view_seed`
 sets the view-sampling seed, `init_seed` the initialization seed (default 42),
 `tile_bin_capacity` the tile-Gaussian pairs budgeted per tile (default 2048,
-as on the desktop trainer), and `backward_candidate` forces a gradient method
-by name instead of the selected one.
+as on the desktop trainer), `backward_candidate` forces a gradient method
+by name instead of the selected one, and `speed_mode` picks `quality`,
+`normal` or `fast` (default; see [../docs/speedup.md](../docs/speedup.md)).
+The capture-to-view app defaults to `fast` as well; see
+[E2E_README.md](E2E_README.md) for its setting.
 
 ## Outputs
 

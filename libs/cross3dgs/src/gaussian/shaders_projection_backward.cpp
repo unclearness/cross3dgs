@@ -1,5 +1,6 @@
 #include "shaders.h"
 
+#include <stdexcept>
 #include <utility>
 
 namespace cross3dgs::detail {
@@ -139,9 +140,9 @@ Projection project_value(vec3 mean,vec3 scale,vec4 rotation) {
                              limit_y_positive)*view.z;
     vec3 t0=(fx*iz)*row0+(-fx*covariance_x*iz*iz)*row2;
     vec3 t1=(fy*iz)*row1+(-fy*covariance_y*iz*iz)*row2;
-    float xx=dot(t0,covariance*t0)+0.3;
+    float xx=dot(t0,covariance*t0)+(camera.state.w!=0u?0.075:0.3);
     float xy=dot(t0,covariance*t1);
-    float yy=dot(t1,covariance*t1)+0.3;
+    float yy=dot(t1,covariance*t1)+(camera.state.w!=0u?0.075:0.3);
     result.conic=vec3(yy,-xy,xx)/(xx*yy-xy*xy);
     return result;
 }
@@ -472,9 +473,15 @@ vec4 load_moment(uvec2 packed) {
                           packed.y&0xffffu,packed.y>>16u);
     return uintBitsToFloat(half_bits<<16u);
 }
+uint sr_state=0u;
+uint sr_next() {
+    sr_state=sr_state*747796405u+2891336453u;
+    uint word=((sr_state>>((sr_state>>28u)+4u))^sr_state)*277803737u;
+    return (word>>22u)^word;
+}
 uvec2 store_moment(vec4 value) {
     uvec4 bits=floatBitsToUint(value);
-    bits+=uvec4(0x7fffu)+((bits>>16u)&uvec4(1u));
+    BF16_ROUNDING
     uvec4 half_bits=bits>>16u;
     return uvec2(half_bits.x|(half_bits.y<<16u),
                  half_bits.z|(half_bits.w<<16u));
@@ -491,7 +498,65 @@ void adam_values(vec4 x,vec4 g,vec4 old_m,vec4 old_v,vec4 lr,
     new_x=x-lr*corrected_m/(sqrt(corrected_v)+vec4(1e-15));
 }
 )") + moment_helpers);
+    if (!optimizer->fp32_adam_moments) {
+        source=Replace(std::move(source),"BF16_ROUNDING",
+            optimizer->bf16_stochastic_rounding
+                ? "uint sr_a=sr_next(),sr_b=sr_next();\n"
+                  "    bits+=uvec4(sr_a&0xffffu,sr_a>>16u,sr_b&0xffffu,sr_b>>16u);"
+                : "bits+=uvec4(0x7fffu)+((bits>>16u)&uvec4(1u));");
+    }
+    if (optimizer->sparse_adam != 0) {
+        if (source.find("    if(i>=camera.state.x) return;\n") == std::string::npos)
+            throw std::logic_error("sparse_adam: fused shader entry not found");
+        // Not rendered this step: every screen-space seed gradient is zero
+        // (the clear precedes backward).
+        //   1: skip the VJP and every Adam update (gsplat/Taming "visible" Adam).
+        //   2: as 1, but still apply the MCMC scale/opacity regularizer step
+        //      (one vec4 parameter + moments) so unseen splats keep fading
+        //      and become relocation candidates.
+        //   3: dense Adam except the 12-vec4 SH-rest update (the bulk of the
+        //      pass's bandwidth), which an unseen splat skips.
+        const std::string idle_cond =
+            "all(equal(projected_grad.value[i].xy,vec2(0.0))) &&\n"
+            "       all(equal(conic_grad.value[i],vec4(0.0))) &&\n"
+            "       all(equal(rgb_grad.value[i].xyz,vec3(0.0)))";
+        std::string gate;
+        if (optimizer->sparse_adam == 1) {
+            gate = "    if(" + idle_cond + ") return;\n";
+        } else if (optimizer->sparse_adam == 2) {
+            gate = "    if(" + idle_cond + R"() {
+        SR_SEED
+        float idle_step=float(meta.value.x+1u);
+        vec4 idle_physical=scale_opacity.value[i];
+        vec4 idle_gradient=vec4(vec3(SCALE_REG/(3.0*float(meta.value.y))),
+                                OPACITY_REG/float(meta.value.y));
+        vec4 idle_u=vec4(log(max(idle_physical.xyz,vec3(1e-8))),
+            log(max(idle_physical.w,1e-8)/max(1.0-idle_physical.w,1e-8)));
+        idle_gradient=vec4(idle_gradient.xyz*idle_physical.xyz,
+            idle_gradient.w*idle_physical.w*(1.0-idle_physical.w));
+        vec4 idle_lr=vec4(vec3(SCALES_LR*pow(SCALES_LR_RATIO,
+            min(float(meta.value.x)/float(MAX_STEPS),1.0))),OPACITY_LR);
+        vec4 idle_x,idle_m,idle_v;
+        adam_values(idle_u,idle_gradient,load_moment(scale_m.value[i]),
+                    load_moment(scale_v.value[i]),idle_lr,
+                    1.0/(1.0-pow(0.9,idle_step)),1.0/(1.0-pow(0.999,idle_step)),
+                    idle_x,idle_m,idle_v);
+        scale_opacity.value[i]=vec4(exp(idle_x.xyz),1.0/(1.0+exp(-idle_x.w)));
+        scale_m.value[i]=store_moment(idle_m);scale_v.value[i]=store_moment(idle_v);
+        return;
+    }
+)";
+        } else if (optimizer->sparse_adam == 3) {
+            gate = "    bool sparse_idle=" + idle_cond + ";\n";
+        } else {
+            throw std::invalid_argument("sparse_adam mode must be 0..3");
+        }
+        source=Replace(std::move(source),
+            "    if(i>=camera.state.x) return;\n",
+            "    if(i>=camera.state.x) return;\n" + gate);
+    }
     source=Replace(std::move(source),"GRADIENT_SINK",R"(
+    SR_SEED
     float step=float(meta.value.x+1u);
     float inverse_bias_m=1.0/(1.0-pow(0.9,step));
     float inverse_bias_v=1.0/(1.0-pow(0.999,step));
@@ -553,6 +618,18 @@ void adam_values(vec4 x,vec4 g,vec4 old_m,vec4 old_v,vec4 lr,
         sh_rest.value[index]=x;sh_rest_m.value[index]=store_moment(m);
         sh_rest_v.value[index]=store_moment(v);
     })");
+    if (optimizer->sparse_adam == 3) {
+        const std::string loop =
+            "    for(uint packed=0u;packed<12u;packed++) {\n"
+            "        uint index=SH_INDEX(i,packed);\n"
+            "        adam_values(sh_rest";
+        if (source.find(loop) == std::string::npos)
+            throw std::logic_error("sparse_adam 3: SH-rest Adam loop not found");
+        source=Replace(std::move(source),loop,
+            "    if(!sparse_idle) for(uint packed=0u;packed<12u;packed++) {\n"
+            "        uint index=SH_INDEX(i,packed);\n"
+            "        adam_values(sh_rest");
+    }
     source=Replace(std::move(source),"MEANS_LR_RATIO",
                    std::to_string(optimizer->means_lr_final/optimizer->means_lr));
     source=Replace(std::move(source),"MEANS_LR",std::to_string(optimizer->means_lr));
@@ -572,6 +649,10 @@ void adam_values(vec4 x,vec4 g,vec4 old_m,vec4 old_v,vec4 lr,
         ? "layout(std430,binding=25) buffer IgsScore { vec4 value[]; } igs_score;"
         : "");
     source=Replace(std::move(source),"IGS_ACCUM",igs_accum);
+    source=Replace(std::move(source),"SR_SEED",
+        !optimizer->fp32_adam_moments && optimizer->bf16_stochastic_rounding
+            ? "sr_state=i*2654435761u^(meta.value.x*2246822519u+3266489917u);"
+            : "");
     if (enable_mip3d) {
         source=Replace(std::move(source),
             "vec4(d_scale,conic_grad.value[i].w)",

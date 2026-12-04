@@ -1,8 +1,47 @@
 #include "shaders.h"
 
+#include <stdexcept>
 #include <utility>
 
 namespace cross3dgs::detail {
+
+namespace {
+// Conservative per-row tile span of the alpha >= 1/255 footprint
+// q(d) = d^T conic d <= 2 ln(255 opacity) (AccuTile, Speedy-Splat sec. 4.1).
+// The ellipse's x-range inside the row's band of pixel centers is reached
+// either on a band edge or at the ellipse's own x-extremum. Projection
+// (count) and pair emission (walk) run this same `precise` code on the
+// same stored floats, so both enumerate identical tiles.
+const char* kTileRowSpanGlsl = R"(
+uint tile_row_span(vec2 center,vec3 conic,float opacity,uint ty,uvec4 rect,
+                   out uint first) {
+    first=rect.x;
+    precise float t=2.0*log(max(opacity,0.00392156862745)/0.00392156862745)*
+                    1.0001+1e-4;
+    precise float det=conic.x*conic.z-conic.y*conic.y;
+    if(!(det>0.0) || !(conic.x>0.0) || !(conic.z>0.0)) return rect.z-rect.x;
+    precise float hx=sqrt(t*conic.z/det);
+    precise float hy=sqrt(t*conic.x/det);
+    precise float y0=float(ty*16u)-center.y;
+    precise float ya=max(y0,-hy);
+    precise float yb=min(y0+15.0,hy);
+    if(ya>yb) return 0u;
+    precise float da=sqrt(max(t*conic.x-det*ya*ya,0.0));
+    precise float db=sqrt(max(t*conic.x-det*yb*yb,0.0));
+    precise float xmin=min(-conic.y*ya-da,-conic.y*yb-db)/conic.x;
+    precise float xmax=max(-conic.y*ya+da,-conic.y*yb+db)/conic.x;
+    precise float ey=conic.y*hx/conic.z;
+    if(ya<=-ey && -ey<=yb) xmax=hx;
+    if(ya<=ey && ey<=yb) xmin=-hx;
+    int tx0=max(int(floor((center.x+xmin)/16.0)),int(rect.x));
+    int tx1=min(int(floor((center.x+xmax)/16.0)),int(rect.z)-1);
+    if(tx1<tx0) return 0u;
+    first=uint(tx0);
+    return uint(tx1-tx0+1);
+}
+)";
+}  // namespace
+
 
 std::string ProjectionShader(size_t gaussian_capacity, uint32_t sh_degree,
                              bool training, bool reorder_sh,
@@ -10,7 +49,8 @@ std::string ProjectionShader(size_t gaussian_capacity, uint32_t sh_degree,
                              bool enable_igs_edge,
                              bool byte_targets,
                              bool split_sh_rest,
-                             bool enable_mip3d) {
+                             bool enable_mip3d,
+                             bool exact_tile_cull) {
     std::string source = R"(#version 450
 layout(local_size_x=256) in;
 struct CameraData { mat4 world_to_camera; vec4 intrinsics; uvec4 dims; uvec4 state; };
@@ -113,7 +153,7 @@ void main() {
             (-fy*covariance_y*inv_z*inv_z)*row2;
     vec3 cov_t0 = covariance * t0;
     vec3 cov_t1 = covariance * t1;
-    float xx=dot(t0,cov_t0)+0.3, xy=dot(t0,cov_t1), yy=dot(t1,cov_t1)+0.3;
+    float xx=dot(t0,cov_t0)+(camera.state.w!=0u?0.075:0.3), xy=dot(t0,cov_t1), yy=dot(t1,cov_t1)+(camera.state.w!=0u?0.075:0.3);
     float determinant=xx*yy-xy*xy;
     if (!(determinant > 0.0) || isnan(determinant) || isinf(determinant)) {
         projected.value[index] = vec4(0.0);
@@ -155,9 +195,24 @@ void main() {
     rgb.value[index]=vec4(max(vec3(0.0),color),1.0);
     IGS_EDGE_ACCUM
     tile_rect.value[index]=uvec4(minimum,maximum);
-    gaussian_tile_counts.value[index]=uint(
-            (maximum.x-minimum.x)*(maximum.y-minimum.y));
+    gaussian_tile_counts.value[index]=TILE_COUNT_EXPR;
 })";
+    if (exact_tile_cull) {
+        source=Replace(std::move(source),"void main() {",
+                       std::string(kTileRowSpanGlsl)+"void main() {");
+        source=Replace(std::move(source),"TILE_COUNT_EXPR;",R"(0u;
+    {
+        uint exact_count=0u,first_tile;
+        uvec4 exact_rect=uvec4(minimum,maximum);
+        for(uint ty=exact_rect.y;ty<exact_rect.w;ty++)
+            exact_count+=tile_row_span(screen,inverse,opacity,ty,exact_rect,
+                                       first_tile);
+        gaussian_tile_counts.value[index]=exact_count;
+    })");
+    } else {
+        source=Replace(std::move(source),"TILE_COUNT_EXPR",
+            "uint((maximum.x-minimum.x)*(maximum.y-minimum.y))");
+    }
     if (enable_mip3d) {
         source=Replace(std::move(source),
             "vec3 scale = scale_opacity.value[index].xyz;",
@@ -516,7 +571,8 @@ void main() {
 std::string EmitPairsShader(size_t gaussian_capacity,
                             size_t pair_capacity,
                             uint32_t depth_bits,
-                            bool depth_ordered) {
+                            bool depth_ordered,
+                            bool exact_tile_cull) {
     std::string source=R"(#version 450
 layout(local_size_x=256) in;
 struct CameraData { mat4 world_to_camera; vec4 intrinsics; uvec4 dims; uvec4 state; };
@@ -572,6 +628,32 @@ void main() {
     }
     source=Replace(std::move(source),"GAUSSIAN_CAPACITY",
                    std::to_string(gaussian_capacity)+"u");
+    if (exact_tile_cull) {
+        // Walk the same per-row spans the projection counted.
+        source=Replace(std::move(source),"void main() {",
+            std::string("layout(std430,binding=")+(depth_ordered ? "8" : "7")+
+            ") readonly buffer ConicOpacity "
+            "{ vec4 value[]; } conic_opacity;\n"+
+            std::string(kTileRowSpanGlsl)+"void main() {");
+        source=Replace(std::move(source),
+            "    uint x=rectangle.x+local_index%rectangle_width;\n"
+            "    uint y=rectangle.y+local_index/rectangle_width;\n",
+            R"(    uint x=rectangle.z-1u,y=rectangle.w-1u;
+    {
+        vec2 walk_center=projected.value[index].xy;
+        vec4 walk_conic=conic_opacity.value[index];
+        uint remaining=local_index,first_tile;
+        for(uint ty=rectangle.y;ty<rectangle.w;ty++) {
+            uint span=tile_row_span(walk_center,walk_conic.xyz,walk_conic.w,
+                                    ty,rectangle,first_tile);
+            if(remaining<span) { x=first_tile+remaining; y=ty; break; }
+            remaining-=span;
+        }
+    }
+)");
+        if (source.find("remaining<span") == std::string::npos)
+            throw std::logic_error("exact_tile_cull: emit walk not inserted");
+    }
     (void)pair_capacity;
     return Replace(std::move(source),"DEPTH_BITS",
                    std::to_string(depth_bits)+"u");
@@ -594,7 +676,7 @@ void main() {
 }
 
 std::string RangeEndsShader(uint32_t depth_bits, uint32_t tile_capacity,
-                            uint32_t grid_width) {
+                            uint32_t grid_width, bool runtime_grid) {
     std::string source=R"(#version 450
 layout(local_size_x=256) in;
 layout(std430,binding=0) readonly buffer Keys { uint value[]; } keys;
@@ -657,14 +739,28 @@ void main() {
 })";
     source=Replace(std::move(source),"DEPTH_BITS",
                    std::to_string(depth_bits)+"u");
-    source=Replace(std::move(source),"GRID_WIDTH",
-                   std::to_string(grid_width)+"u");
+    if (runtime_grid) {
+        // The per-step grid differs from the full-resolution one.
+        const std::string masks_decl =
+            "layout(std430,binding=8) writeonly buffer TileMasks { uint value[]; } tile_masks;\n";
+        if (source.find(masks_decl) == std::string::npos)
+            throw std::logic_error("runtime_grid: TileMasks binding not found");
+        source=Replace(std::move(source),masks_decl, masks_decl +
+            "struct RuntimeCamera { mat4 world_to_camera; vec4 intrinsics; uvec4 dims; uvec4 state; };\n"
+            "layout(std430,binding=9) readonly buffer RuntimeCameraBlock "
+            "{ RuntimeCamera runtime_camera; };\n");
+        source=Replace(std::move(source),"GRID_WIDTH","runtime_camera.dims.x");
+    } else {
+        source=Replace(std::move(source),"GRID_WIDTH",
+                       std::to_string(grid_width)+"u");
+    }
     return Replace(std::move(source),"TILE_CAPACITY",
                    std::to_string(tile_capacity)+"u");
 }
 
 std::string SelectCameraShader(bool explicit_copy, bool randomize_views,
-                               bool epoch_shuffle_views, uint32_t view_seed) {
+                               bool epoch_shuffle_views, uint32_t view_seed,
+                               bool strided_pixels) {
     std::string source = R"(#version 450
 struct CameraData { mat4 world_to_camera; vec4 intrinsics; uvec4 dims; uvec4 state; };
 layout(local_size_x=1) in;
@@ -688,7 +784,25 @@ void main() {
     uint view=VIEW_INDEX;
     CAMERA_COPY
     selected.camera.state=uvec4(meta.value.y,view,meta.value.x,0u);
+    STRIDE_ADJUST
 })";
+    source=Replace(std::move(source),"STRIDE_ADJUST",strided_pixels ? R"(
+    {
+        // Pixel (u,v) of this half-resolution view is the full-resolution
+        // pixel (2u+ox,2v+oy); the offset cycles (0,0),(1,1),(1,0),(0,1).
+        uint phase=meta.value.x&3u;
+        uint ox=(phase==1u||phase==2u)?1u:0u, oy=(phase==1u||phase==3u)?1u:0u;
+        uvec4 full_dims=atlas.camera[view].dims;
+        vec4 k=atlas.camera[view].intrinsics;
+        uint w=full_dims.z/2u, h=full_dims.w/2u;
+        selected.camera.intrinsics=vec4(0.5*k.x,0.5*k.y,
+            0.5*(k.z-0.5-float(ox))+0.5,0.5*(k.w-0.5-float(oy))+0.5);
+        selected.camera.dims=uvec4((w+15u)/16u,(h+15u)/16u,w,h);
+        // Whole-vector store: some Adreno drivers miscompile single-lane
+        // stores into a full uvec4 store (see IncrementStepShader).
+        selected.camera.state=uvec4(meta.value.y,view,meta.value.x,
+            (full_dims.z&0x7fffu)|((full_dims.w&0x7fffu)<<15u)|(ox<<30u)|(oy<<31u));
+    })" : "");
     const std::string random_index =
             "hash32(meta.value.x ^ " + std::to_string(view_seed) +
             "u) % max(meta.value.z, 1u)";

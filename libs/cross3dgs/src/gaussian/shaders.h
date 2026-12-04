@@ -9,7 +9,8 @@ namespace cross3dgs::detail {
 std::string ProjectionShader(size_t gaussian_capacity, uint32_t sh_degree,
                              bool training, bool reorder_sh, bool flatten_camera_block,
                              bool enable_igs_edge = false, bool byte_targets = false,
-                             bool split_sh_rest = false, bool enable_mip3d = false);
+                             bool split_sh_rest = false, bool enable_mip3d = false,
+                             bool exact_tile_cull = false);
 
 std::string RasterShader(uint32_t tile_capacity);
 
@@ -27,15 +28,17 @@ std::string PreparePairsShader(size_t gaussian_capacity, size_t pair_capacity,
                                bool indirect_pairs, size_t rank_padded_capacity = 0);
 
 std::string EmitPairsShader(size_t gaussian_capacity, size_t pair_capacity,
-                            uint32_t depth_bits, bool depth_ordered = false);
+                            uint32_t depth_bits, bool depth_ordered = false,
+                            bool exact_tile_cull = false);
 
 std::string RangeStartsShader(uint32_t depth_bits);
 
 std::string RangeEndsShader(uint32_t depth_bits, uint32_t tile_capacity,
-                            uint32_t grid_width);
+                            uint32_t grid_width, bool runtime_grid = false);
 
 std::string SelectCameraShader(bool explicit_copy, bool randomize_views,
-                               bool epoch_shuffle_views, uint32_t view_seed);
+                               bool epoch_shuffle_views, uint32_t view_seed,
+                               bool strided_pixels = false);
 
 std::string SsimForwardShader();
 
@@ -63,12 +66,21 @@ std::string AdrenoSeparableSsimBackwardShader(float l1_weight, float ssim_weight
                                               bool full_image_ssim = false,
                                               bool adreno_channel_split = false);
 
+std::string TileSsimLossShader(float l1_weight, float ssim_weight, bool byte_targets,
+                               bool stream_target = false, size_t target_pixels = 0);
+
+// Remap TARGET_FETCH to the full-resolution target for strided sampling.
+std::string ApplyStridedTargetFetch(std::string source);
+
 std::string RasterBackwardShader(uint32_t tile_capacity, bool native_float_atomic_add,
                                  bool external_pixel_gradient = false,
                                  bool byte_targets = false, bool stream_target = false,
-                                 size_t target_pixels = 0);
+                                 size_t target_pixels = 0,
+                                 uint32_t chunk_size = 0,
+                                 uint32_t max_subgroups = 32);
 
-std::string PerSplatRasterBackwardShader(bool native_float_atomic_add,
+std::string PerSplatRasterBackwardShader(
+bool native_float_atomic_add,
                                          bool external_pixel_gradient,
                                          bool byte_targets, bool stream_target = false,
                                          size_t target_pixels = 0,
@@ -108,7 +120,8 @@ std::string AdamShader(uint32_t group, float learning_rate_xyz, float learning_r
                        float learning_rate_final = 0.0f, uint32_t max_steps = 30000,
                        bool multistep = false, uint32_t mu_start = 0,
                        uint32_t mu_stage2 = 0, uint32_t mu_n1 = 1, uint32_t mu_n2 = 1,
-                       bool fp32_moments = false);
+                       bool fp32_moments = false, bool stochastic_rounding = false,
+                       uint32_t sparse_sh_vec4s = 0, bool sparse_sh_reordered = false);
 
 std::string IncrementStepShader(bool scalar_meta_store);
 
