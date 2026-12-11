@@ -1482,9 +1482,12 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
         [weakSelf showSurfaceImage:ImageFromRgba(image)];
     };
     callbacks.training_preview_layout = [weakSelf](const cross3dgs::TrainingPreviewLayout& layout) {
+        // A block captures a reference as a reference, and the engine's layout
+        // is gone by the time this one runs.
+        const cross3dgs::TrainingPreviewLayout copy = layout;
         dispatch_async(dispatch_get_main_queue(), ^{
             E2eViewController* strongSelf = weakSelf;
-            if (strongSelf != nil) strongSelf->_trainingLayout = layout;
+            if (strongSelf != nil) strongSelf->_trainingLayout = copy;
         });
     };
     callbacks.finished = [weakSelf](int exitCode, const std::string& message, const std::string&) {
