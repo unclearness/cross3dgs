@@ -58,6 +58,19 @@ endif()
 add_test(NAME Cross3dgs.ScheduleLedger
     COMMAND cross_3dgs_schedule_ledger_test)
 
+# The capture-to-view apps' MP4/MOV metadata reader: the one part of
+# libs/cross3dgs_sfm that does not need COLMAP.
+add_executable(cross_3dgs_video_metadata_test cpu/test_video_metadata.cpp
+    "${CMAKE_SOURCE_DIR}/libs/cross3dgs_sfm/src/video_metadata.cc")
+target_include_directories(cross_3dgs_video_metadata_test PRIVATE
+    "${CMAKE_SOURCE_DIR}/libs/cross3dgs_sfm/include")
+target_compile_features(cross_3dgs_video_metadata_test PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(cross_3dgs_video_metadata_test
+        PRIVATE /W4 /permissive- /utf-8)
+endif()
+add_test(NAME Cross3dgs.VideoMetadata COMMAND cross_3dgs_video_metadata_test)
+
 add_executable(cross_3dgs_orbit_view_test cpu/test_orbit_view.cpp)
 target_link_libraries(cross_3dgs_orbit_view_test PRIVATE cross3dgs)
 if(MSVC)

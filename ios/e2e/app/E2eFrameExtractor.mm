@@ -4,6 +4,7 @@
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
+#include <algorithm>
 #include <cmath>
 #include <optional>
 #include <sstream>
@@ -110,6 +111,7 @@ BOOL E2eWriteJpeg(CGImageRef image, NSString* path, double quality) {
                                  targetFrames:(NSInteger)targetFrames
                                     posesPath:(nullable NSString*)posesPath
                                    priorsPath:(nullable NSString*)priorsPath
+                                    focal35mm:(double)focal35mm
                                      progress:(void (^)(NSInteger, NSInteger))progress
                                         error:(NSError**)error {
     NSFileManager* manager = NSFileManager.defaultManager;
@@ -134,7 +136,13 @@ BOOL E2eWriteJpeg(CGImageRef image, NSString* path, double quality) {
         if (error) *error = MakeError(@"video has no decodable track");
         return nil;
     }
-    const CGSize natural = track.naturalSize;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    // The generator bounds the frame after rotation.
+    const CGRect oriented = CGRectApplyAffineTransform(
+            CGRectMake(0, 0, track.naturalSize.width, track.naturalSize.height), track.preferredTransform);
+#pragma clang diagnostic pop
+    const CGSize natural = CGSizeMake(std::abs(oriented.size.width), std::abs(oriented.size.height));
     const double longest = std::max(natural.width, natural.height);
     const double scale = longest > kMaxDecodeDimension ? kMaxDecodeDimension / longest : 1.0;
     AVAssetImageGenerator* generator = ExactGenerator(
@@ -219,6 +227,24 @@ BOOL E2eWriteJpeg(CGImageRef image, NSString* path, double quality) {
         }
         NSString* text = [NSString stringWithUTF8String:(header.str() + prior_lines.str()).c_str()];
         if (![text writeToFile:priorsPath atomically:YES encoding:NSUTF8StringEncoding error:error]) {
+            return nil;
+        }
+    } else if (!poses && priorsPath != nil) {
+        std::ostringstream text;
+        text.precision(17);
+        if (focal35mm > 0 && decoded_width > 0) {
+            // COLMAP's rule for EXIF's 35 mm equivalent focal length.
+            const double focal = focal35mm / 35.0 * static_cast<double>(std::max(decoded_width, decoded_height));
+            text << "# video without poses; focal length " << focal35mm
+                 << " mm (35 mm equivalent) from its metadata\n"
+                 << "# intrinsics " << focal << ' ' << focal << ' ' << decoded_width / 2.0 << ' '
+                 << decoded_height / 2.0 << ' ' << decoded_width << ' ' << decoded_height << '\n';
+            result.intrinsicsPrior = YES;
+        } else {
+            text << "# video without poses or focal length metadata\n";
+        }
+        NSString* contents = [NSString stringWithUTF8String:text.str().c_str()];
+        if (![contents writeToFile:priorsPath atomically:YES encoding:NSUTF8StringEncoding error:error]) {
             return nil;
         }
     }

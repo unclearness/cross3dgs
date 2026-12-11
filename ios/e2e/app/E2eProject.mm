@@ -232,8 +232,16 @@ BOOL E2eCopyTreeNoOverwrite(NSString* source, NSString* destination,
         _sensorFile = [root stringByAppendingPathComponent:@"sensors.csv"];
         _screenshotFile = [root stringByAppendingPathComponent:@"capture.png"];
         _manifestFile = [root stringByAppendingPathComponent:@"capture_manifest.json"];
+        _importFile = [root stringByAppendingPathComponent:@"import.json"];
     }
     return self;
+}
+
+- (NSArray<NSString*>*)requiredFiles {
+    if ([NSFileManager.defaultManager fileExistsAtPath:_importFile]) {
+        return @[ _videoFile, _importFile, _screenshotFile ];
+    }
+    return @[ _videoFile, _rawPosesFile, _sensorFile, _screenshotFile ];
 }
 
 static unsigned long long FileSize(NSString* path) {
@@ -241,7 +249,7 @@ static unsigned long long FileSize(NSString* path) {
 }
 
 - (nullable NSString*)completenessError {
-    for (NSString* path in @[ _videoFile, _rawPosesFile, _sensorFile, _screenshotFile ]) {
+    for (NSString* path in [self requiredFiles]) {
         if (FileSize(path) == 0) {
             return [NSString stringWithFormat:@"capture %@ has no %@", _captureId,
                                               path.lastPathComponent];
@@ -260,7 +268,7 @@ static unsigned long long FileSize(NSString* path) {
         return @"capture manifest id does not match directory";
     }
     NSDictionary* hashes = json[@"artifact_sha256"];
-    if (![hashes isKindOfClass:NSDictionary.class] || hashes.count < 4) {
+    if (![hashes isKindOfClass:NSDictionary.class] || hashes.count < [self requiredFiles].count) {
         return @"capture has an incomplete SHA-256 inventory";
     }
     for (NSString* name in hashes) {
@@ -283,7 +291,7 @@ static unsigned long long FileSize(NSString* path) {
     NSString* incomplete = [self completenessError];
     if (incomplete != nil) return incomplete;
     NSMutableDictionary* hashes = [NSMutableDictionary dictionary];
-    for (NSString* path in @[ _videoFile, _rawPosesFile, _sensorFile, _screenshotFile ]) {
+    for (NSString* path in [self requiredFiles]) {
         hashes[path.lastPathComponent] = E2eSha256(path);
     }
     NSDictionary* json = @{
@@ -349,7 +357,10 @@ static unsigned long long FileSize(NSString* path) {
 NSDictionary* E2ePipelineConfig(NSInteger frameTargetCount,
                                 NSDictionary* optimizationConfig,
                                 NSString* preset, NSInteger tileBinCapacity,
-                                BOOL sfmLivePreview) {
+                                BOOL sfmLivePreview,
+                                NSDictionary* sfmConfig) {
+    const BOOL globalMapper = [sfmConfig[@"mapper"] isEqualToString:@"global"];
+    const BOOL shared = [sfmConfig[@"shared_intrinsics"] boolValue];
     // Keys and values follow ProjectEvidence.pipelineConfig on Android; the
     // iOS-only entries name the capture API and the decoder.
     return @{
@@ -361,10 +372,12 @@ NSDictionary* E2ePipelineConfig(NSInteger frameTargetCount,
         @"frame_candidates_per_target" : @"2",
         @"frame_max_decode_dimension" : @"1920",
         @"frame_jpeg_quality" : @"92",
-        @"sfm" : @"incremental_colmap_cpu_sift8192_single_camera_v1",
+        @"sfm" : [NSString stringWithFormat:@"%@_colmap_cpu_sift8192_%@_v2", sfmConfig[@"mapper"],
+                                            shared ? @"single_camera" : @"camera_per_image"],
+        @"sfm_colmap_version" : @"4.2.1",
         @"sfm_feature_max_image_size" : @"2400",
         @"sfm_max_sift_features" : @"8192",
-        @"sfm_pairing" : @"exhaustive_le_100_else_sequential",
+        @"sfm_pairing" : globalMapper ? @"exhaustive_le_100_else_sequential" : sfmConfig[@"matching"],
         @"sfm_exhaustive_block_size" : @"20",
         @"sfm_sequential_overlap" : @"15",
         @"sfm_init_min_num_inliers" : @"50",
@@ -391,6 +404,15 @@ NSDictionary* E2ePipelineConfig(NSInteger frameTargetCount,
     };
 }
 
+NSDictionary* E2eSfmConfig(NSDictionary* _Nullable config) {
+    id shared = config[@"shared_intrinsics"];
+    return @{
+        @"mapper" : [config[@"mapper"] isEqual:@"global"] ? @"global" : @"incremental",
+        @"matching" : [config[@"matching"] isEqual:@"exhaustive"] ? @"exhaustive" : @"sequential",
+        @"shared_intrinsics" : @([shared isKindOfClass:NSNumber.class] ? [shared boolValue] : YES),
+    };
+}
+
 NSDictionary* E2eEnvironment(void) {
     struct utsname name {};
     uname(&name);
@@ -410,6 +432,7 @@ NSDictionary* E2eEnvironment(void) {
 NSMutableDictionary* E2eNewManifest(NSString* runId, NSString* preset,
                                     NSInteger frameTargetCount,
                                     NSDictionary* optimizationConfig,
+                                    NSDictionary* sfmConfig,
                                     NSDictionary* environment) {
     return [@{
         @"schema_version" : @6,
@@ -420,6 +443,7 @@ NSMutableDictionary* E2eNewManifest(NSString* runId, NSString* preset,
         @"stage" : @"capture",
         @"preset" : preset,
         @"optimization_config" : [optimizationConfig mutableCopy],
+        @"sfm_config" : sfmConfig,
         @"capture_source" : @"",
         @"image_directory" : @"training/images",
         @"sparse_directory" : @"training/sparse/0",

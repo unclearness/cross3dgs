@@ -52,7 +52,9 @@ class LivePreview {
   LivePreview& operator=(const LivePreview&) = delete;
 
   void SetStage(int stage);
-  // Total pairs the matcher will verify (0 if unknown, e.g. sequential).
+  // Names the mapper in the caption; call before the mapping stage.
+  void SetGlobalMapper() { global_mapper_ = true; }
+  // Total pairs the matcher will verify (0 if unknown).
   void SetExpectedPairs(size_t pairs);
   // Copies what the turntable needs; call from the mapping thread.
   void OnReconstruction(const colmap::Reconstruction& reconstruction);
@@ -100,6 +102,7 @@ class LivePreview {
 
   std::atomic<int> stage_{CROSS3DGS_SFM_STAGE_FEATURES};
   std::atomic<size_t> expected_pairs_{0};
+  std::atomic<bool> global_mapper_{false};
 
   // Swapped, never copied, under the lock: the mapping thread must not wait
   // on the (low-priority) preview thread.

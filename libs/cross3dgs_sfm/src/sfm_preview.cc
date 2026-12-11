@@ -758,11 +758,13 @@ bool LivePreview::RenderMapping(bool final_frame) {
   }
   const size_t total = std::max(num_input_images_, model.cameras.size());
   ProgressBar(canvas, total > 0 ? static_cast<double>(model.cameras.size()) / total : 0.0);
-  caption_ = std::string(final_frame ? "Sparse model " : "Incremental SfM ") +
+  const std::string up = model.down.norm() < 0.5f ? "" : " \xC2\xB7 up = gravity";
+  caption_ = std::string(final_frame        ? "Sparse model "
+                         : global_mapper_   ? "Global SfM "
+                                            : "Incremental SfM ") +
              std::to_string(model.cameras.size()) + "/" + std::to_string(total) +
              " images \xC2\xB7 " + WithThousands(model.points.size()) + " points\n" +
-             (final_frame ? "Frusta = cameras \xC2\xB7 up = gravity"
-                          : "Frusta = cameras (orange = newest) \xC2\xB7 up = gravity");
+             (final_frame ? "Frusta = cameras" : "Frusta = cameras (orange = newest)") + up;
   return true;
 }
 

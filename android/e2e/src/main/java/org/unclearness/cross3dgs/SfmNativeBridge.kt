@@ -18,13 +18,28 @@ object SfmNativeBridge {
 
     fun loadError(): String? = loadResult.exceptionOrNull()?.message
 
-    fun runIncremental(
+    fun run(
         imagePath: String,
         workspacePath: String,
         priorsPath: String?,
+        config: SfmConfig,
     ): Int {
         loadResult.getOrThrow()
-        return nativeRun(imagePath, workspacePath, priorsPath, false, true)
+        return nativeRun(
+            imagePath, workspacePath, priorsPath,
+            config.mapper == SfmMapper.GLOBAL,
+            config.effectiveMatching.nativeValue,
+            config.sharedIntrinsics,
+        )
+    }
+
+    /**
+     * The 35 mm equivalent focal length recorded in an MP4/MOV's metadata, or
+     * null when it records none (most Android phones do not; iPhones do).
+     */
+    fun videoFocal35mm(videoPath: String): Double? {
+        loadResult.getOrThrow()
+        return nativeVideoFocal35mm(videoPath).takeIf { it > 0.0 }
     }
 
     fun cancel() {
@@ -73,8 +88,11 @@ object SfmNativeBridge {
         workspacePath: String,
         priorsPath: String?,
         useGlobal: Boolean,
+        matching: Int,
         singleCamera: Boolean,
     ): Int
+
+    private external fun nativeVideoFocal35mm(videoPath: String): Double
 
     private external fun nativeCancel()
 

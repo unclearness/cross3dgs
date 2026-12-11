@@ -77,6 +77,11 @@ BOOL E2eDirectoryHasFiles(NSString* path);
 @property(nonatomic, readonly) NSString* sensorFile;
 @property(nonatomic, readonly) NSString* screenshotFile;
 @property(nonatomic, readonly) NSString* manifestFile;
+// import.json: present instead of the AR files when the video came from
+// another app.
+@property(nonatomic, readonly) NSString* importFile;
+// The files a sealed capture must hold.
+- (NSArray<NSString*>*)requiredFiles;
 - (instancetype)initWithRoot:(NSString*)root;
 - (nullable NSString*)completenessError;
 - (nullable NSString*)sealError;
@@ -95,11 +100,20 @@ BOOL E2eDirectoryHasFiles(NSString* path);
 NSMutableDictionary* E2eNewManifest(NSString* runId, NSString* preset,
                                     NSInteger frameTargetCount,
                                     NSDictionary* optimizationConfig,
+                                    NSDictionary* sfmConfig,
                                     NSDictionary* environment);
+// SfM choices of a run, as the manifest's sfm_config holds them:
+//   mapper            incremental | global
+//   matching          sequential | exhaustive (incremental mapper only)
+//   shared_intrinsics one camera for all frames (YES), or one per frame
+// config's values where valid, the defaults (incremental, sequential, shared)
+// elsewhere; nil config = defaults.
+NSDictionary* E2eSfmConfig(NSDictionary* _Nullable config);
 NSDictionary* E2ePipelineConfig(NSInteger frameTargetCount,
                                 NSDictionary* optimizationConfig,
                                 NSString* preset, NSInteger tileBinCapacity,
-                                BOOL sfmLivePreview);
+                                BOOL sfmLivePreview,
+                                NSDictionary* sfmConfig);
 NSDictionary* E2eEnvironment(void);
 
 NS_ASSUME_NONNULL_END
