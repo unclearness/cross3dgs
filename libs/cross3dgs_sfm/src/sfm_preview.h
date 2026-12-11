@@ -54,8 +54,9 @@ class LivePreview {
   void SetStage(int stage);
   // Names the mapper in the caption; call before the mapping stage.
   void SetGlobalMapper() { global_mapper_ = true; }
-  // Total pairs the matcher will verify (0 if unknown).
-  void SetExpectedPairs(size_t pairs);
+  // Total pairs the matcher will verify (0 if unknown), and whether they are
+  // all pairs; call before the matching stage.
+  void SetExpectedPairs(size_t pairs, bool exhaustive);
   // Copies what the turntable needs; call from the mapping thread.
   void OnReconstruction(const colmap::Reconstruction& reconstruction);
 
@@ -71,6 +72,7 @@ class LivePreview {
     std::vector<Camera> cameras;  // sorted by image name (capture order)
     std::unordered_set<std::string> newest;
     Eigen::Vector3f down = Eigen::Vector3f::Zero();  // zero: unknown
+    bool down_is_gravity = false;  // from the frame priors, not a guess
   };
   // One verified image pair: COLMAP's pair id and its inlier count.
   struct MatchedPair {
@@ -102,6 +104,7 @@ class LivePreview {
 
   std::atomic<int> stage_{CROSS3DGS_SFM_STAGE_FEATURES};
   std::atomic<size_t> expected_pairs_{0};
+  std::atomic<bool> exhaustive_{false};
   std::atomic<bool> global_mapper_{false};
 
   // Swapped, never copied, under the lock: the mapping thread must not wait

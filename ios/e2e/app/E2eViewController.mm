@@ -108,7 +108,6 @@ std::string Std(NSString* value) { return value.UTF8String ?: ""; }
 NSString* SfmStatus(NSString* caption) {
     NSArray<NSArray<NSString*>*>* steps = @[
         @[ @"SIFT ", @"SIFT extraction " ],
-        @[ @"Matching ", @"Feature matching " ],
         @[ @"Incremental SfM ", @"Incremental mapping " ],
         @[ @"Global SfM ", @"Global mapping " ],
         @[ @"Sparse model ", @"Mapping done " ],
@@ -1240,12 +1239,13 @@ static void SfmLog(const char* line, void* user) {
                      : stage == CROSS3DGS_SFM_STAGE_MATCHING ? kMatchingScreenshotStage
                                                              : nil;
     if (shot == nil || [_previewShotsRequested containsObject:shot]) return;
-    // The captions start "SIFT done/total" and "Matching done/total pairs",
+    // The captions start "SIFT done/total" and "Sequential matching
+    // done/total pairs" or "Brute-force matching ...",
     // with thousands separators (sfm_preview.cc).
     const char* plain = [caption stringByReplacingOccurrencesOfString:@"," withString:@""].UTF8String;
     long long done = 0, total = 0;
     const int parsed = stage == CROSS3DGS_SFM_STAGE_FEATURES ? sscanf(plain, "SIFT %lld/%lld", &done, &total)
-                                                             : sscanf(plain, "Matching %lld/%lld", &done, &total);
+                                                             : sscanf(plain, "%*s matching %lld/%lld", &done, &total);
     if (parsed != 2 || total <= 0 || done * 2 < total) return;
     [_previewShotsRequested addObject:shot];
     [self captureStageScreenshot:shot surfaceImage:nil required:NO completion:^(BOOL ok) {

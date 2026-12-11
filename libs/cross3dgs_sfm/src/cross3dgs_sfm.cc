@@ -412,7 +412,7 @@ int Run(const fs::path& image_path,
             << (exhaustive ? "exhaustive" : "sequential") << ", " << num_pairs
             << " pairs) ===";
   if (preview) {
-    preview->SetExpectedPairs(num_pairs);
+    preview->SetExpectedPairs(num_pairs, exhaustive);
     preview->SetStage(CROSS3DGS_SFM_STAGE_MATCHING);
   }
   if (exhaustive) {
@@ -479,7 +479,24 @@ int Run(const fs::path& image_path,
     pipeline.SetCheckIfStoppedFunc(
         []() { return g_cancel_requested.load(); });
     if (preview) {
-      pipeline.AddCallback(colmap::GlobalPipeline::MODEL_UPDATE_CALLBACK, snapshot);
+      // The global pipeline colors the points only after its last update, so
+      // color them here whenever an update brought new (black) ones; the
+      // final colors overwrite these.
+      const int num_threads = g_actual_mapping.load();
+      pipeline.AddCallback(
+          colmap::GlobalPipeline::MODEL_UPDATE_CALLBACK, [&, num_threads]() {
+            for (size_t i = 0; i < reconstruction_manager->Size(); ++i) {
+              const auto& model = reconstruction_manager->Get(i);
+              size_t num_black = 0;
+              for (const auto& [id, point] : model->Points3D()) {
+                if (point.color.isZero()) ++num_black;
+              }
+              if (num_black * 20 > model->NumPoints3D()) {
+                model->ExtractColorsForAllImages(image_path, num_threads);
+              }
+            }
+            snapshot();
+          });
     }
     pipeline.Run();
     if (num_priors_written > 0 && reconstruction_manager->Size() > 0) {

@@ -2526,14 +2526,13 @@ class E2eActivity : Activity(), NativeBridge.Listener {
          */
         private val PREVIEW_SCREENSHOTS = mapOf(
             1 to PreviewShot("sfm_features", Regex("""^SIFT ([\d,]+)/([\d,]+)""")),
-            2 to PreviewShot("sfm_matching", Regex("""^Matching ([\d,]+)/([\d,]+) pairs""")),
+            2 to PreviewShot("sfm_matching", Regex("""^(?:Sequential|Brute-force) matching ([\d,]+)/([\d,]+) pairs""")),
         )
         private val OPTIONAL_SCREENSHOT_STAGES =
             PREVIEW_SCREENSHOTS.values.map(PreviewShot::stage).toSet()
         /** Step names for the leading words of the SfM preview captions. */
         private val SFM_STEP_NAMES = mapOf(
             "SIFT " to "SIFT extraction ",
-            "Matching " to "Feature matching ",
             "Incremental SfM " to "Incremental mapping ",
             "Global SfM " to "Global mapping ",
             "Sparse model " to "Mapping done ",
