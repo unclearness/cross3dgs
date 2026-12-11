@@ -1609,12 +1609,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             capture.verifySealed()
             return
         }
-        val files = listOf(
-            capture.videoFile,
-            capture.rawArcorePosesFile,
-            capture.sensorFile,
-            capture.screenshotFile,
-        ).filter(File::isFile)
+        val files = capture.requiredFiles().filter(File::isFile)
         val hashes = org.json.JSONObject()
         files.forEach { file ->
             hashes.put(file.name, ProjectEvidence.sha256(file))
