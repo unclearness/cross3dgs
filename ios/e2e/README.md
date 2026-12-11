@@ -88,7 +88,8 @@ Tap **Capture**, walk slowly around the subject with the phone held so the
 subject stays in view, and tap **Stop recording**. The app then extracts
 frames, runs SfM, optimizes, and opens the viewer automatically (drag =
 rotate, pinch = zoom, two fingers = pan). **Run saved capture**, **Replay
-frozen SfM input** and **Open finished run** behave as on Android. **Share
+frozen SfM input**, **Open finished run**, **Import video** (from Photos or
+Files) and **SfM settings** behave as on Android. **Share
 PLY** sends `splat_gravity_up.ply` (world down rotated to +Y; `splat.ply` when
 the run has no gravity priors) and `bench.json` through the share sheet (Files,
 AirDrop, …); the run directories are also visible in the Files app.
@@ -117,3 +118,8 @@ SfM runs) for new runs; `pipeline_config.sfm_live_preview` records it.
 `fast`, see [../../docs/speedup.md](../../docs/speedup.md)); the 3DGS settings
 dialog has the same field, and `optimization_config.speed_mode` in the
 manifest records it.
+`-sfm_mapper incremental|global`,
+`-sfm_matching sequential|exhaustive` and
+`-shared_intrinsics YES|NO` set the SfM choices of the run, and
+`-import_video <path>` starts a run from a video file (Documents-relative
+or absolute).

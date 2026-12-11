@@ -4,4 +4,4 @@
 [submodule "external/colmap"]
 	path = external/colmap
 	url = https://github.com/unclearness/colmap.git
-	branch = android-port
+	branch = mobile-4.2.1

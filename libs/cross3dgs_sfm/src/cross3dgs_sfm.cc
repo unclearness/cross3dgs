@@ -1,13 +1,13 @@
 // CPU COLMAP sparse SfM shared by the Android and iOS capture-to-view apps.
 //
-// Both platforms run this one recorded SfM configuration: faiss-index SIFT
-// matching, single shared camera, 8192 features at max image size 2400,
-// exhaustive pairing up to 100 images and sequential (overlap 15) above,
-// relaxed incremental init, and position priors when frame_priors.txt is
-// present. The stages are composed manually because
+// Both platforms run the same SfM: faiss-index SIFT matching, 8192 features at
+// max image size 2400, relaxed incremental init, and position priors when
+// frame_priors.txt has them. The caller chooses the mapper (incremental or
+// global), the pairing and whether the images share one camera. The stages are
+// composed manually because
 // AutomaticReconstructionController's SIFT_BRUTEFORCE matcher allocates
 // multi-GB distance matrices. Logging goes through a C log callback. An
-// optional camera-model override serves image-folder inputs that carry no
+// optional camera-model override replaces PINHOLE for inputs without an
 // intrinsics prior, and on iOS only the extraction/matching thread counts are
 // memory-bounded (see MemoryBoundedThreads).
 
@@ -51,6 +51,7 @@
 #include "colmap/controllers/pairing.h"
 #include "colmap/estimators/alignment.h"
 #include "colmap/estimators/two_view_geometry.h"
+#include "colmap/estimators/view_graph_calibration.h"
 #include "colmap/feature/extractor.h"
 #include "colmap/feature/matcher.h"
 #include "colmap/feature/sift.h"
@@ -282,6 +283,7 @@ int Run(const fs::path& image_path,
         const std::string& priors_path,
         const std::string& camera_model,
         bool use_global,
+        int matching,
         bool single_camera) {
   const fs::path database_path = workspace / "database.db";
   const fs::path sparse_path = workspace / "sparse";
@@ -293,6 +295,8 @@ int Run(const fs::path& image_path,
       ParsePriorsFile(priors_path, &priors, &prior_intrinsics)) {
     LOG(INFO) << "Loaded " << priors.size() << " frame priors"
               << (prior_intrinsics.valid ? " (with intrinsics)" : "");
+  } else if (prior_intrinsics.valid) {
+    LOG(INFO) << "Loaded intrinsics (no frame priors)";
   }
 
   // Live preview (optional): read-only observer of the stages below.
@@ -328,6 +332,7 @@ int Run(const fs::path& image_path,
   colmap::ImageReaderOptions reader_options;
   reader_options.image_path = image_path;
   reader_options.single_camera = single_camera;
+  reader_options.single_camera_per_image = !single_camera;
   if (prior_intrinsics.valid) {
     // Known intrinsics from the AR capture; marks has_prior_focal_length.
     reader_options.camera_model = "PINHOLE";
@@ -335,8 +340,12 @@ int Run(const fs::path& image_path,
     params << prior_intrinsics.fx << "," << prior_intrinsics.fy << ","
            << prior_intrinsics.cx << "," << prior_intrinsics.cy;
     reader_options.camera_params = params.str();
-  } else if (!camera_model.empty()) {
-    reader_options.camera_model = camera_model;
+  } else {
+    reader_options.camera_model = camera_model.empty() ? "PINHOLE" : camera_model;
+    // First guess of an unknown focal length, refined by the mapper. COLMAP's
+    // 1.2 is a 42 mm equivalent; a phone's main camera is about 30 mm once
+    // video stabilization has cropped it.
+    reader_options.default_focal_length_factor = 0.85;
   }
 
   colmap::FeatureExtractionOptions extraction_options;
@@ -369,7 +378,7 @@ int Run(const fs::path& image_path,
     LOG(INFO) << "Wrote " << num_priors_written << " pose priors to database";
   }
 
-  // Stage 2: matching. Exhaustive for small sets, sequential beyond 100.
+  // Stage 2: matching.
   size_t num_images = 0;
   {
     auto database = colmap::Database::Open(database_path);
@@ -386,13 +395,27 @@ int Run(const fs::path& image_path,
   colmap::TwoViewGeometryOptions geometry_options;
   geometry_options.ransac_options.random_seed = g_seed.load();
 
-  LOG(INFO) << "=== Feature matching (" << num_images << " images) ===";
+  const bool exhaustive =
+      matching == CROSS3DGS_SFM_MATCHING_EXHAUSTIVE ||
+      (matching == CROSS3DGS_SFM_MATCHING_AUTO && num_images <= 100);
+  constexpr int kSequentialOverlap = 15;
+  size_t num_pairs = num_images * (num_images - 1) / 2;
+  if (!exhaustive) {
+    // SequentialPairGenerator with quadratic_overlap: neighbors 2^i apart.
+    num_pairs = 0;
+    for (int i = 0; i < kSequentialOverlap; ++i) {
+      const size_t step = size_t{1} << i;
+      if (step < num_images) num_pairs += num_images - step;
+    }
+  }
+  LOG(INFO) << "=== Feature matching (" << num_images << " images, "
+            << (exhaustive ? "exhaustive" : "sequential") << ", " << num_pairs
+            << " pairs) ===";
   if (preview) {
-    preview->SetExpectedPairs(num_images <= 100 ? num_images * (num_images - 1) / 2
-                                                : 0);
+    preview->SetExpectedPairs(num_pairs, exhaustive);
     preview->SetStage(CROSS3DGS_SFM_STAGE_MATCHING);
   }
-  if (num_images <= 100) {
+  if (exhaustive) {
     colmap::ExhaustivePairingOptions pairing_options;
     // Small blocks keep cancellation responsive (Thread::Stop is honored
     // only between blocks).
@@ -404,7 +427,8 @@ int Run(const fs::path& image_path,
     }
   } else {
     colmap::SequentialPairingOptions pairing_options;
-    pairing_options.overlap = 15;
+    pairing_options.overlap = kSequentialOverlap;
+    pairing_options.quadratic_overlap = true;
     pairing_options.loop_detection = false;
     if (!RunStageThread(colmap::CreateSequentialFeatureMatcher(
             pairing_options, matching_options, geometry_options,
@@ -416,20 +440,64 @@ int Run(const fs::path& image_path,
   // Stage 3: mapping.
   auto reconstruction_manager =
       std::make_shared<colmap::ReconstructionManager>();
-  if (preview) preview->SetStage(CROSS3DGS_SFM_STAGE_MAPPING);
+  if (preview) {
+    if (use_global) preview->SetGlobalMapper();
+    preview->SetStage(CROSS3DGS_SFM_STAGE_MAPPING);
+  }
+  // Runs on this (mapping) thread after each model update; copies only.
+  const auto snapshot = [&]() {
+    if (const auto model = largest(*reconstruction_manager)) {
+      preview->OnReconstruction(*model);
+    }
+  };
   if (use_global) {
     LOG(INFO) << "=== Global mapping ===";
     colmap::GlobalPipelineOptions options;
     options.image_path = image_path;
+    OverrideThreads(g_mapping_threads.load(), &options.num_threads);
+    g_actual_mapping = options.num_threads;
+    options.random_seed = g_seed.load();
     if (have_gravity) {
       options.mapper.rotation_averaging.use_gravity = true;
       LOG(INFO) << "Rotation averaging with gravity priors";
     }
     auto database = colmap::Database::Open(database_path);
+    if (!prior_intrinsics.valid) {
+      // The global mapper does not recover from a wrong focal length the way
+      // the incremental one does, so estimate it from the fundamental
+      // matrices first.
+      colmap::ViewGraphCalibrationOptions calibration;
+      calibration.random_seed = g_seed.load();
+      calibration.solver_options.num_threads = options.num_threads;
+      if (!colmap::CalibrateViewGraph(calibration, database.get())) {
+        LOG(WARNING) << "Focal length estimation failed; using the initial guess";
+      }
+    }
+    if (g_cancel_requested) return CROSS3DGS_SFM_CANCELED;
     colmap::GlobalPipeline pipeline(std::move(options), database,
                                     reconstruction_manager);
     pipeline.SetCheckIfStoppedFunc(
         []() { return g_cancel_requested.load(); });
+    if (preview) {
+      // The global pipeline colors the points only after its last update, so
+      // color them here whenever an update brought new (black) ones; the
+      // final colors overwrite these.
+      const int num_threads = g_actual_mapping.load();
+      pipeline.AddCallback(
+          colmap::GlobalPipeline::MODEL_UPDATE_CALLBACK, [&, num_threads]() {
+            for (size_t i = 0; i < reconstruction_manager->Size(); ++i) {
+              const auto& model = reconstruction_manager->Get(i);
+              size_t num_black = 0;
+              for (const auto& [id, point] : model->Points3D()) {
+                if (point.color.isZero()) ++num_black;
+              }
+              if (num_black * 20 > model->NumPoints3D()) {
+                model->ExtractColorsForAllImages(image_path, num_threads);
+              }
+            }
+            snapshot();
+          });
+    }
     pipeline.Run();
     if (num_priors_written > 0 && reconstruction_manager->Size() > 0) {
       const std::vector<colmap::PosePrior> db_priors =
@@ -440,7 +508,7 @@ int Run(const fs::path& image_path,
         colmap::Sim3d metric_from_model;
         if (colmap::AlignReconstructionToPosePriors(
                 *reconstruction_manager->Get(i), db_priors, ransac_options,
-                &metric_from_model)) {
+                /*prior_position_fallback_stddev=*/1.0, &metric_from_model)) {
           reconstruction_manager->Get(i)->Transform(metric_from_model);
           LOG(INFO) << "Aligned global model " << i
                     << " to pose priors (metric)";
@@ -474,12 +542,6 @@ int Run(const fs::path& image_path,
     pipeline.SetCheckIfStoppedFunc(
         []() { return g_cancel_requested.load(); });
     if (preview) {
-      // Runs on this (mapping) thread after each registration; copies only.
-      const auto snapshot = [&]() {
-        if (const auto model = largest(*reconstruction_manager)) {
-          preview->OnReconstruction(*model);
-        }
-      };
       pipeline.AddCallback(
           colmap::IncrementalPipeline::INITIAL_IMAGE_PAIR_REG_CALLBACK, snapshot);
       pipeline.AddCallback(colmap::IncrementalPipeline::NEXT_IMAGE_REG_CALLBACK,
@@ -492,6 +554,12 @@ int Run(const fs::path& image_path,
   if (reconstruction_manager->Size() == 0) {
     LOG(ERROR) << "No sparse model produced";
     return CROSS3DGS_SFM_NO_MODEL;
+  }
+  for (const auto& [camera_id, camera] : largest(*reconstruction_manager)->Cameras()) {
+    LOG(INFO) << "Camera " << camera_id << ": " << camera.ModelName() << " "
+              << camera.width << "x" << camera.height << " focal "
+              << camera.MeanFocalLength();
+    if (single_camera) break;
   }
   reconstruction_manager->Write(sparse_path);
   if (preview) {
@@ -511,6 +579,7 @@ extern "C" int cross3dgs_sfm_run(const char* image_path,
                                  const char* priors_path,
                                  const char* camera_model,
                                  int use_global,
+                                 int matching,
                                  int single_camera,
                                  cross3dgs_sfm_log_fn log,
                                  void* log_user_data) {
@@ -533,7 +602,7 @@ extern "C" int cross3dgs_sfm_run(const char* image_path,
                  workspace_path != nullptr ? workspace_path : "",
                  priors_path != nullptr ? priors_path : "",
                  camera_model != nullptr ? camera_model : "",
-                 use_global != 0, single_camera != 0);
+                 use_global != 0, matching, single_camera != 0);
   } catch (const std::exception& e) {
     LOG(ERROR) << "Reconstruction failed: " << e.what();
     result = CROSS3DGS_SFM_FAILED;

@@ -28,12 +28,14 @@ class ProjectPipeline(
         }
         workspace.requireEmpty(workspace.sfmWorkspace, "SfM")
         workspace.sfmSparse.mkdirs()
-        onStatus("Running incremental COLMAP with ARCore priors")
+        onStatus("Running ${manifest.sfmConfig.summary()} COLMAP" +
+            if (manifest.positionPriorCount > 0) " with ARCore priors" else "")
         val priors = workspace.framePriorsFile.takeIf(File::isFile)?.absolutePath
-        val exit = SfmNativeBridge.runIncremental(
+        val exit = SfmNativeBridge.run(
             workspace.sourceImages.absolutePath,
             workspace.sfmWorkspace.absolutePath,
             priors,
+            manifest.sfmConfig,
         )
         check(!canceled) { "SfM canceled" }
         check(exit == 0) { "COLMAP failed with exit code $exit" }

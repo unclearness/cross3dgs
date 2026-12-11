@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import java.io.File
+import kotlin.math.roundToInt
 
 /**
  * Extracts still frames from a video for SfM input.
@@ -33,7 +34,10 @@ object VideoFrameExtractor {
      * When [poses] is given (ARCore capture), per-frame pose priors are
      * interpolated at each kept frame's timestamp and written to [priorsOut]
      * in the format consumed by the native pipeline (see
-     * libs/cross3dgs_sfm/src/cross3dgs_sfm.cc).
+     * libs/cross3dgs_sfm/src/cross3dgs_sfm.cc). Without poses (an imported
+     * video), [priorsOut] gets the intrinsics derived from [focal35mm], the
+     * 35 mm equivalent focal length in the video's metadata, or a comment
+     * saying there are none, in which case SfM estimates them.
      */
     fun extract(
         context: Context,
@@ -42,6 +46,7 @@ object VideoFrameExtractor {
         targetFrames: Int,
         poses: PosesFile? = null,
         priorsOut: File? = null,
+        focal35mm: Double? = null,
         onProgress: (Int, Int) -> Unit,
     ): Int {
         val retriever = MediaMetadataRetriever()
@@ -127,6 +132,8 @@ object VideoFrameExtractor {
                         .append(' ').append(dsz[0]).append(' ').append(dsz[1]).append('\n')
                 }
                 priorsOut.writeText(header.toString() + priorLines.toString())
+            } else if (poses == null && priorsOut != null) {
+                priorsOut.writeText(videoPriors(focal35mm, decodedSize))
             } else {
                 check(priorsOut == null || !priorsOut.exists()) {
                     "unexpected pre-existing frame-prior output"
@@ -138,18 +145,68 @@ object VideoFrameExtractor {
         }
     }
 
+    /** frame_priors.txt of a video without poses: intrinsics at most. */
+    private fun videoPriors(focal35mm: Double?, size: IntArray?): String {
+        if (focal35mm == null || size == null) {
+            return "# video without poses or focal length metadata\n"
+        }
+        // COLMAP's rule for EXIF's 35 mm equivalent focal length.
+        val focal = focal35mm / 35.0 * maxOf(size[0], size[1])
+        return "# video without poses; focal length $focal35mm mm (35 mm equivalent) " +
+            "from its metadata\n" +
+            "# intrinsics $focal $focal ${size[0] / 2.0} ${size[1] / 2.0} " +
+            "${size[0]} ${size[1]}\n"
+    }
+
+    /** Writes the sharpest of five frames spread over [video] as a PNG. */
+    fun writePreview(video: File, output: File) {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(video.path)
+            val durationMs = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+            check(durationMs > 0) { "the file holds no playable video" }
+            var best: Bitmap? = null
+            var bestScore = -1.0
+            for (fraction in listOf(0.2, 0.35, 0.5, 0.65, 0.8)) {
+                val frame = decodeScaled(
+                    retriever, (fraction * durationMs * 1000).toLong()) ?: continue
+                val score = sharpness(frame)
+                if (score > bestScore) {
+                    best?.recycle()
+                    best = frame
+                    bestScore = score
+                } else {
+                    frame.recycle()
+                }
+            }
+            val frame = checkNotNull(best) { "this device cannot decode the video" }
+            output.outputStream().use { frame.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            frame.recycle()
+        } finally {
+            retriever.release()
+        }
+    }
+
     private fun decodeScaled(retriever: MediaMetadataRetriever, timeUs: Long): Bitmap? {
-        val w = retriever.extractMetadata(
+        val codedWidth = retriever.extractMetadata(
             MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-        val h = retriever.extractMetadata(
+        val codedHeight = retriever.extractMetadata(
             MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+        // The size above is before rotation; the decoded frame is after it.
+        val rotation = retriever.extractMetadata(
+            MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+        val sideways = rotation == 90 || rotation == 270
+        val w = if (sideways) codedHeight else codedWidth
+        val h = if (sideways) codedWidth else codedHeight
         return if (w > MAX_DECODE_DIM || h > MAX_DECODE_DIM) {
             val scale = MAX_DECODE_DIM.toFloat() / maxOf(w, h)
             retriever.getScaledFrameAtTime(
                 timeUs,
                 MediaMetadataRetriever.OPTION_CLOSEST,
-                (w * scale).toInt(),
-                (h * scale).toInt())
+                (w * scale).roundToInt(),
+                (h * scale).roundToInt())
         } else {
             retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
         }

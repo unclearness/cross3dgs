@@ -2,15 +2,18 @@ package org.unclearness.cross3dgs
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import android.text.InputType
 import android.text.TextUtils
 import android.view.MotionEvent
@@ -23,7 +26,9 @@ import androidx.core.view.WindowInsetsCompat
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -55,6 +60,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
     private lateinit var logScroll: ScrollView
     private lateinit var progress: ProgressBar
     private lateinit var captureButton: Button
+    private lateinit var importVideoButton: Button
     private lateinit var savedCaptureButton: Button
     private lateinit var frozenReplayButton: Button
     private lateinit var openFinishedButton: Button
@@ -63,6 +69,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
     private lateinit var optimizeButton: Button
     private lateinit var presetButton: Button
     private lateinit var frameTargetButton: Button
+    private lateinit var sfmSettingsButton: Button
     private lateinit var optimizationSettingsButton: Button
     private lateinit var viewButton: Button
     private lateinit var surface: SurfaceView
@@ -71,6 +78,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
     private var preset = OptimizationPreset.DEMO
     private var frameTargetCount = DEFAULT_FRAME_TARGET_COUNT
     private var optimizationConfig = OptimizationConfig()
+    private var sfmConfig = SfmConfig()
     private val viewerExecutor = Executors.newSingleThreadExecutor()
     // Decodes the frames shown while extraction runs, off the extraction
     // thread; a frame arriving while one is still decoding is skipped.
@@ -161,7 +169,8 @@ class E2eActivity : Activity(), NativeBridge.Listener {
                 environment = ProjectEvidence.environment(this),
                 pipelineConfig = ProjectEvidence.pipelineConfig(
                     manifest.frameTargetCount, manifest.optimizationConfig,
-                    manifest.preset, TILE_BIN_CAPACITY, sfmPreviewEnabled, sfmThreads, sfmCpus),
+                    manifest.preset, TILE_BIN_CAPACITY, sfmPreviewEnabled, sfmThreads, sfmCpus,
+                    manifest.sfmConfig),
             ).also(workspace::save)
         }
         val resumeFinalInventory = manifest.stage == PipelineStage.VIEW &&
@@ -202,7 +211,33 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             }
             optimizationConfig = optimizationConfig.copy(speedMode = mode)
         }
+        sfmConfig = manifest.sfmConfig
+        intent.getStringExtra("sfm_mapper")?.let { name ->
+            sfmConfig = sfmConfig.copy(mapper = requireNotNull(SfmConfig.mapperOf(name)) {
+                "sfm_mapper must be incremental or global: $name"
+            })
+        }
+        intent.getStringExtra("sfm_matching")?.let { name ->
+            sfmConfig = sfmConfig.copy(matching = requireNotNull(SfmConfig.matchingOf(name)) {
+                "sfm_matching must be sequential, exhaustive or auto: $name"
+            })
+        }
+        if (intent.hasExtra("shared_intrinsics")) {
+            sfmConfig = sfmConfig.copy(
+                sharedIntrinsics = intent.getBooleanExtra("shared_intrinsics", true))
+        }
         buildUi()
+        // So that a run resumed at an unstarted SfM stage uses them too.
+        if (!relaunched && SFM_EXTRAS.any(intent::hasExtra) && manifest.stage in
+            setOf(PipelineStage.CAPTURE, PipelineStage.EXTRACT, PipelineStage.SFM)) {
+            manifest = manifest.copy(
+                sfmConfig = sfmConfig,
+                pipelineConfig = manifest.pipelineConfig + ProjectEvidence.pipelineConfig(
+                    manifest.frameTargetCount, manifest.optimizationConfig,
+                    manifest.preset, TILE_BIN_CAPACITY, sfmPreviewEnabled, sfmThreads, sfmCpus,
+                    sfmConfig),
+            ).also(workspace::save)
+        }
         RunKeepAliveService.onCancelRequested = {
             NativeBridge.requestStop()
             SfmNativeBridge.cancel()
@@ -247,6 +282,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             setLines(3)
         }
         captureButton = compactButton("Capture") { startImmutableCapture() }
+        importVideoButton = compactButton("Import video") { chooseVideo() }
         savedCaptureButton = compactButton("Run saved capture") { chooseSavedCapture() }
         frozenReplayButton =
             compactButton("Replay frozen SfM input") { chooseFrozenReplay() }
@@ -266,6 +302,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             refresh()
         }
         frameTargetButton = compactButton { showFrameTargetDialog() }
+        sfmSettingsButton = compactButton { showSfmSettingsDialog() }
         optimizationSettingsButton = compactButton { showOptimizationSettingsDialog() }
         viewButton = compactButton("View result") { prepareViewerAndRender() }
         viewButton.isEnabled = false
@@ -323,9 +360,10 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         // controls two per row, then the surface takes most of the screen.
         root.addView(status)
         root.addView(buttonRow(captureButton, extractButton, sfmButton, optimizeButton))
-        root.addView(buttonRow(openFinishedButton, savedCaptureButton))
-        root.addView(buttonRow(frozenReplayButton, presetButton))
-        root.addView(buttonRow(frameTargetButton, optimizationSettingsButton))
+        root.addView(buttonRow(importVideoButton, openFinishedButton))
+        root.addView(buttonRow(savedCaptureButton, frozenReplayButton))
+        root.addView(buttonRow(presetButton, frameTargetButton))
+        root.addView(buttonRow(sfmSettingsButton, optimizationSettingsButton))
         root.addView(progress)
         root.addView(surfaceHost, LinearLayout.LayoutParams(-1, 0, 5f))
         root.addView(buttonRow(viewButton, resetViewButton, cancelButton))
@@ -423,6 +461,71 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             }
         }
         dialog.show()
+    }
+
+    private fun matchingLabel(matching: SfmMatching): String = when (matching) {
+        SfmMatching.SEQUENTIAL -> "sequential"
+        SfmMatching.EXHAUSTIVE -> "brute force"
+        SfmMatching.AUTO -> "auto"
+    }
+
+    private fun showSfmSettingsDialog() {
+        val mappers = SfmMapper.entries
+        val matchings = listOf(SfmMatching.SEQUENTIAL, SfmMatching.EXHAUSTIVE)
+        fun spinner(labels: List<String>, selected: Int) = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@E2eActivity, android.R.layout.simple_spinner_dropdown_item, labels)
+            setSelection(selected.coerceAtLeast(0))
+        }
+        val mapperSpinner = spinner(
+            listOf("Incremental", "Global"), mappers.indexOf(sfmConfig.mapper))
+        val matchingSpinner = spinner(
+            listOf("Sequential (fast)", "Brute force (all pairs, slow)"),
+            matchings.indexOf(sfmConfig.matching))
+        val matchingTitle = TextView(this).apply { text = "Matching" }
+        val sharedCheck = CheckBox(this).apply {
+            text = "Shared camera intrinsics (one camera for all frames)"
+            isChecked = sfmConfig.sharedIntrinsics
+        }
+        mapperSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?, view: View?, position: Int, id: Long,
+            ) {
+                // The choice of matching belongs to the incremental mapper.
+                val shown = if (mappers[position] == SfmMapper.INCREMENTAL) {
+                    View.VISIBLE
+                } else {
+                    View.GONE
+                }
+                matchingTitle.visibility = shown
+                matchingSpinner.visibility = shown
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 0, 48, 0)
+            addView(TextView(this@E2eActivity).apply { text = "Mapper" })
+            addView(mapperSpinner)
+            addView(matchingTitle)
+            addView(matchingSpinner)
+            addView(sharedCheck)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("SfM settings")
+            .setView(form)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Apply") { _, _ ->
+                sfmConfig = SfmConfig(
+                    mapper = mappers[mapperSpinner.selectedItemPosition],
+                    matching = matchings[matchingSpinner.selectedItemPosition],
+                    sharedIntrinsics = sharedCheck.isChecked,
+                )
+                persistPendingConfiguration()
+                refresh()
+            }
+            .show()
     }
 
     private fun showOptimizationSettingsDialog() {
@@ -525,9 +628,10 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             preset = preset,
             frameTargetCount = frameTargetCount,
             optimizationConfig = optimizationConfig,
+            sfmConfig = sfmConfig,
             pipelineConfig = ProjectEvidence.pipelineConfig(
                 frameTargetCount, optimizationConfig, preset,
-                TILE_BIN_CAPACITY, sfmPreviewEnabled, sfmThreads, sfmCpus),
+                TILE_BIN_CAPACITY, sfmPreviewEnabled, sfmThreads, sfmCpus, sfmConfig),
         ).also(workspace::save)
     }
 
@@ -993,9 +1097,88 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         )
     }
 
+    /** Picks a video from another app (gallery, files, cloud storage). */
+    private fun chooseVideo() {
+        if (refuseWhileRunning()) return
+        val pick = Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("video/*")
+        try {
+            startActivityForResult(pick, REQUEST_VIDEO)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "No app to pick a video with", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /**
+     * Copies [source] into a new sealed capture and starts a run from it. The
+     * video has no AR poses, so SfM gets no position or gravity priors.
+     */
+    private fun importVideo(source: Uri) {
+        if (refuseWhileRunning()) return
+        setBusy(true, "Importing video")
+        stageThread {
+            var capture: CaptureRecord? = null
+            val result = runCatching {
+                val record = captureStore.create().also { capture = it }
+                val input = if (source.scheme == "file") {
+                    File(requireNotNull(source.path)).inputStream()
+                } else {
+                    checkNotNull(contentResolver.openInputStream(source)) {
+                        "cannot open the video"
+                    }
+                }
+                input.use { from -> record.videoFile.outputStream().use { from.copyTo(it) } }
+                VideoFrameExtractor.writePreview(record.videoFile, record.screenshotFile)
+                record.importFile.writeText(org.json.JSONObject().apply {
+                    put("schema_version", 1)
+                    put("source_name", displayName(source))
+                    put("imported_at_epoch_ms", System.currentTimeMillis())
+                }.toString(2) + "\n")
+                sealCapture(record)
+                record
+            }
+            if (result.isFailure) runCatching { capture?.root?.deleteRecursively() }
+            runOnUiThread {
+                result.fold(
+                    onSuccess = { beginRunFromCapture(it, "imported_video") },
+                    onFailure = { error ->
+                        appendLog("Video import failed: ${error.message}")
+                        Toast.makeText(
+                            this, "Video import failed: ${error.message}", Toast.LENGTH_LONG,
+                        ).show()
+                        setBusy(false)
+                        refresh()
+                    },
+                )
+            }
+        }
+    }
+
+    private fun displayName(source: Uri): String {
+        if (source.scheme == "file") return source.lastPathSegment.orEmpty()
+        return runCatching {
+            contentResolver.query(
+                source, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null,
+            )?.use { if (it.moveToFirst()) it.getString(0) else null }
+        }.getOrNull().orEmpty()
+    }
+
     private fun chooseSavedCapture() {
         if (refuseWhileRunning()) return
-        val captures = captureStore.listComplete()
+        // Listing verifies every capture's hashes, videos included.
+        setBusy(true, "Checking saved captures")
+        stageThread {
+            val captures = captureStore.listComplete()
+            runOnUiThread {
+                setBusy(false)
+                refresh()
+                showSavedCaptures(captures)
+            }
+        }
+    }
+
+    private fun showSavedCaptures(captures: List<CaptureRecord>) {
         if (captures.isEmpty()) {
             Toast.makeText(this, "No completed captures", Toast.LENGTH_LONG).show()
             return
@@ -1085,6 +1268,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         preset = loaded.preset
         frameTargetCount = loaded.frameTargetCount
         optimizationConfig = loaded.optimizationConfig
+        sfmConfig = loaded.sfmConfig
         log.text = ""
         refresh()
         prepareViewerAndRender()
@@ -1157,10 +1341,11 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             stage = PipelineStage.SFM,
             preset = preset,
             optimizationConfig = optimizationConfig,
+            sfmConfig = sfmConfig,
             frameTargetCount = sourceManifest.frameTargetCount,
             pipelineConfig = ProjectEvidence.pipelineConfig(
                 sourceManifest.frameTargetCount, optimizationConfig, preset,
-                TILE_BIN_CAPACITY, sfmPreviewEnabled, sfmThreads, sfmCpus),
+                TILE_BIN_CAPACITY, sfmPreviewEnabled, sfmThreads, sfmCpus, sfmConfig),
             captureSource = sourceLabel,
             extractedFrames = sourceManifest.extractedFrames,
             positionPriorCount = sourceManifest.positionPriorCount,
@@ -1264,10 +1449,12 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             stage = PipelineStage.OPTIMIZE,
             preset = preset,
             optimizationConfig = optimizationConfig,
+            sfmConfig = sourceManifest.sfmConfig,
             frameTargetCount = sourceManifest.frameTargetCount,
             pipelineConfig = ProjectEvidence.pipelineConfig(
                 sourceManifest.frameTargetCount, optimizationConfig, preset,
-                TILE_BIN_CAPACITY, sfmPreviewEnabled, sfmThreads, sfmCpus) + mapOf(
+                TILE_BIN_CAPACITY, sfmPreviewEnabled, sfmThreads, sfmCpus,
+                sourceManifest.sfmConfig) + mapOf(
                 "sfm_reused_from_run" to source.root.name,
                 "sfm_stage_times_measured_in" to source.root.name),
             captureSource = sourceLabel,
@@ -1311,29 +1498,62 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         poseSamples: Int = 0,
         sensorSamples: Int = 0,
     ) {
-        capture.requireComplete()
-        sealCapture(capture)
-        if (manifest.captureId.isNotEmpty() || manifest.stage != PipelineStage.CAPTURE) {
-            switchToFreshRun()
+        // Imported videos can be gigabytes, so hashing and copying stay off
+        // the UI thread.
+        setBusy(true, "Preparing capture")
+        stageThread {
+            val sealed = runCatching {
+                capture.requireComplete()
+                sealCapture(capture)
+            }
+            runOnUiThread {
+                sealed.onFailure { error ->
+                    appendLog("Capture unusable: ${error.message}")
+                    Toast.makeText(
+                        this, "Capture unusable: ${error.message}", Toast.LENGTH_LONG,
+                    ).show()
+                    setBusy(false)
+                    refresh()
+                    return@runOnUiThread
+                }
+                if (manifest.captureId.isNotEmpty() ||
+                    manifest.stage != PipelineStage.CAPTURE) {
+                    switchToFreshRun()
+                }
+                stageThread {
+                    val copied = runCatching { copyCapture(capture) }
+                    runOnUiThread {
+                        copied.onFailure { error ->
+                            recordFailure(error)
+                            setBusy(false)
+                            refresh()
+                            return@runOnUiThread
+                        }
+                        startRunFromCopiedCapture(
+                            capture, source, captureMs, poseSamples, sensorSamples)
+                    }
+                }
+            }
         }
+    }
+
+    private fun copyCapture(capture: CaptureRecord) {
         workspace.requireEmpty(workspace.captureDir, "run capture input")
-        capture.videoFile.copyTo(workspace.videoFile, overwrite = false)
-        capture.rawArcorePosesFile.copyTo(
-            workspace.rawArcorePosesFile, overwrite = false)
-        if (capture.sensorFile.isFile) {
-            capture.sensorFile.copyTo(workspace.sensorFile, overwrite = false)
+        (capture.requiredFiles() + capture.manifestFile).forEach { file ->
+            file.copyTo(File(workspace.captureDir, file.name), overwrite = false)
         }
-        if (capture.screenshotFile.isFile) {
-            capture.screenshotFile.copyTo(
-                File(workspace.captureDir, "capture.png"), overwrite = false)
-        }
-        capture.manifestFile.copyTo(
-            File(workspace.captureDir, "capture_manifest.json"), overwrite = false)
-        if (capture.screenshotFile.isFile) {
-            val target = File(workspace.screenshotsDir, "capture.png")
-            capture.screenshotFile.copyTo(target, overwrite = false)
-            recordScreenshot("capture", target)
-        }
+        capture.screenshotFile.copyTo(
+            File(workspace.screenshotsDir, "capture.png"), overwrite = false)
+    }
+
+    private fun startRunFromCopiedCapture(
+        capture: CaptureRecord,
+        source: String,
+        captureMs: Long,
+        poseSamples: Int,
+        sensorSamples: Int,
+    ) {
+        recordScreenshot("capture", File(workspace.screenshotsDir, "capture.png"))
         manifest = manifest.copy(
             captureId = capture.id,
             runId = workspace.root.name,
@@ -1342,10 +1562,11 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             captureSource = source,
             preset = preset,
             optimizationConfig = optimizationConfig,
+            sfmConfig = sfmConfig,
             frameTargetCount = frameTargetCount,
             pipelineConfig = ProjectEvidence.pipelineConfig(
                 frameTargetCount, optimizationConfig, preset,
-                TILE_BIN_CAPACITY, sfmPreviewEnabled, sfmThreads, sfmCpus),
+                TILE_BIN_CAPACITY, sfmPreviewEnabled, sfmThreads, sfmCpus, sfmConfig),
             stageTimesMs = if (captureMs > 0) {
                 manifest.stageTimesMs + ("capture" to captureMs)
             } else manifest.stageTimesMs,
@@ -1366,11 +1587,12 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             runId = runId,
             preset = preset,
             optimizationConfig = optimizationConfig,
+            sfmConfig = sfmConfig,
             frameTargetCount = frameTargetCount,
             environment = ProjectEvidence.environment(this),
             pipelineConfig = ProjectEvidence.pipelineConfig(
                 frameTargetCount, optimizationConfig, preset,
-                TILE_BIN_CAPACITY, sfmPreviewEnabled, sfmThreads, sfmCpus),
+                TILE_BIN_CAPACITY, sfmPreviewEnabled, sfmThreads, sfmCpus, sfmConfig),
         ).also(workspace::save)
         ProjectTelemetry.start(this, workspace.telemetryFile, "capture")
         viewerReady = false
@@ -1387,12 +1609,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             capture.verifySealed()
             return
         }
-        val files = listOf(
-            capture.videoFile,
-            capture.rawArcorePosesFile,
-            capture.sensorFile,
-            capture.screenshotFile,
-        ).filter(File::isFile)
+        val files = capture.requiredFiles().filter(File::isFile)
         val hashes = org.json.JSONObject()
         files.forEach { file ->
             hashes.put(file.name, ProjectEvidence.sha256(file))
@@ -1415,6 +1632,10 @@ class E2eActivity : Activity(), NativeBridge.Listener {
     @Deprecated("Legacy result API keeps the benchmark module dependency-free")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_VIDEO) {
+            if (resultCode == RESULT_OK) data?.data?.let(::importVideo)
+            return
+        }
         if (requestCode != REQUEST_CAPTURE || resultCode != RESULT_OK) return
         val root = data?.getStringExtra(ArCaptureActivity.EXTRA_CAPTURE_ROOT)
             ?.let(::File) ?: return
@@ -1448,13 +1669,23 @@ class E2eActivity : Activity(), NativeBridge.Listener {
                 }
                 val poses = workspace.rawArcorePosesFile.takeIf(File::isFile)
                     ?.let(PosesFile::parse)
+                val focal35mm = if (poses == null && SfmNativeBridge.isAvailable()) {
+                    SfmNativeBridge.videoFocal35mm(workspace.videoFile.absolutePath)
+                } else {
+                    null
+                }
+                if (poses == null) {
+                    appendLog(focal35mm?.let { "Video metadata: focal length $it mm (35 mm equivalent)" }
+                        ?: "Video metadata has no focal length; SfM estimates it")
+                }
                 val count = VideoFrameExtractor.extract(
                     this,
-                    android.net.Uri.fromFile(workspace.videoFile),
+                    Uri.fromFile(workspace.videoFile),
                     workspace.sourceImages,
                     manifest.frameTargetCount,
                     poses,
                     workspace.framePriorsFile,
+                    focal35mm,
                 ) { done, total ->
                     runOnUiThread {
                         progress.max = total
@@ -1576,7 +1807,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             "SfM requires stage=sfm, got ${manifest.stage}"
         }
         ProjectTelemetry.setStage("sfm")
-        setBusy(true, "SfM: Running incremental reconstruction")
+        setBusy(true, "SfM: Running ${manifest.sfmConfig.mapper.name.lowercase()} reconstruction")
         startService(Intent(this, RunKeepAliveService::class.java))
         previewShotsRequested.clear()
         previewShots.clear()
@@ -1743,6 +1974,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
     private fun setBusy(busy: Boolean, message: String? = null) {
         runOnUiThread {
             captureButton.isEnabled = !busy
+            importVideoButton.isEnabled = !busy
             savedCaptureButton.isEnabled = !busy
             frozenReplayButton.isEnabled = !busy
             openFinishedButton.isEnabled = !busy
@@ -1751,6 +1983,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             optimizeButton.isEnabled = !busy
             presetButton.isEnabled = !busy
             frameTargetButton.isEnabled = !busy
+            sfmSettingsButton.isEnabled = !busy
             optimizationSettingsButton.isEnabled = !busy
             viewButton.isEnabled = !busy
             message?.let { status.text = it }
@@ -1760,6 +1993,11 @@ class E2eActivity : Activity(), NativeBridge.Listener {
     private fun refresh() {
         presetButton.text = "Preset: ${preset.name}"
         frameTargetButton.text = "Extract frames: $frameTargetCount"
+        sfmSettingsButton.text = "SfM ${sfmConfig.mapper.name}" +
+            (if (sfmConfig.mapper == SfmMapper.INCREMENTAL) {
+                " ${matchingLabel(sfmConfig.matching)}"
+            } else "") +
+            (if (sfmConfig.sharedIntrinsics) "" else " per-image K")
         optimizationSettingsButton.text =
             // Speed mode first: the one-line label truncates at the end.
             "3DGS ${optimizationConfig.speedMode.uppercase()} " +
@@ -1887,6 +2125,11 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             status.post { prepareViewerAndRender() }
             return
         }
+        intent.getStringExtra("import_video")?.takeUnless { relaunched }?.let { path ->
+            require(File(path).isFile) { "import_video is not a readable file: $path" }
+            status.post { importVideo(Uri.fromFile(File(path))) }
+            return
+        }
         if (relaunched || !intent.getBooleanExtra("auto_start", false)) return
         manifest = manifest.copy(autoRunToEnd = true).also(workspace::save)
         status.post {
@@ -1915,7 +2158,8 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             val captureJson = org.json.JSONObject(captureManifest.readText())
             val hashes = captureJson.optJSONObject("artifact_sha256")
                 ?: error("sealed capture has no artifact_sha256 inventory")
-            check(hashes.length() >= 4) { "sealed capture inventory is incomplete" }
+            // Three for an imported video, four for an AR capture.
+            check(hashes.length() >= 3) { "sealed capture inventory is incomplete" }
             hashes.keys().forEach { name ->
                 check(!name.contains('/') && !name.contains('\\')) {
                     "capture artifact must be a direct child: $name"
@@ -2252,6 +2496,8 @@ class E2eActivity : Activity(), NativeBridge.Listener {
          */
         private const val TILE_BIN_CAPACITY = 2048
         private const val REQUEST_CAPTURE = 41
+        private const val REQUEST_VIDEO = 42
+        private val SFM_EXTRAS = listOf("sfm_mapper", "sfm_matching", "shared_intrinsics")
         private const val DEFAULT_FRAME_TARGET_COUNT = 60
         private const val MIN_FRAME_TARGET_COUNT = 8
         private const val MAX_FRAME_TARGET_COUNT = 240
@@ -2280,16 +2526,16 @@ class E2eActivity : Activity(), NativeBridge.Listener {
          */
         private val PREVIEW_SCREENSHOTS = mapOf(
             1 to PreviewShot("sfm_features", Regex("""^SIFT ([\d,]+)/([\d,]+)""")),
-            2 to PreviewShot("sfm_matching", Regex("""^Matching ([\d,]+)/([\d,]+) pairs""")),
+            2 to PreviewShot("sfm_matching", Regex("""^(?:Sequential|Brute-force) matching ([\d,]+)/([\d,]+) pairs""")),
         )
         private val OPTIONAL_SCREENSHOT_STAGES =
             PREVIEW_SCREENSHOTS.values.map(PreviewShot::stage).toSet()
         /** Step names for the leading words of the SfM preview captions. */
         private val SFM_STEP_NAMES = mapOf(
             "SIFT " to "SIFT extraction ",
-            "Matching " to "Feature matching ",
             "Incremental SfM " to "Incremental mapping ",
-            "Sparse model " to "Incremental mapping done ",
+            "Global SfM " to "Global mapping ",
+            "Sparse model " to "Mapping done ",
         )
         private val ACTIVE_FINAL_INVENTORIES =
             ConcurrentHashMap.newKeySet<String>()

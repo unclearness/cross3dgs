@@ -47,9 +47,11 @@ add_subdirectory("${CROSS3DGS_SFM_COLMAP_SOURCE}" colmap)
 # reads the database through a separate read-only connection.
 find_package(SQLite3 REQUIRED)
 
-add_library(cross3dgs_sfm STATIC src/cross3dgs_sfm.cc src/sfm_preview.cc)
+add_library(cross3dgs_sfm STATIC src/cross3dgs_sfm.cc src/sfm_preview.cc
+    src/video_metadata.cc)
 target_link_libraries(cross3dgs_sfm PRIVATE
     colmap_controllers
+    colmap_estimators
     colmap_scene
     colmap_sensor
     colmap_util

@@ -43,6 +43,19 @@ adb install -r android\e2e\build\outputs\apk\release\e2e-release.apk
 3. In the viewer, drag to rotate, pinch to zoom, and drag with two fingers to
    pan. The view is level with gravity and orbits the subject.
 
+**Import video** starts a run from a video another app recorded, such as the
+phone's camera app (walk around the subject the same way; zooming or cutting
+during the video breaks SfM). It has no AR poses, so scale and the up
+direction are unknown and the viewer may open tilted. The focal length comes
+from the video's metadata when it has one (iPhone videos usually do, Android
+videos usually do not); otherwise SfM estimates it. The imported video is
+kept with the captures.
+
+**SfM settings** selects the mapper (incremental, the default, or global),
+for the incremental mapper the matching (sequential, the default and fast, or
+brute force), and whether all frames share one set of intrinsics (on by
+default; turn it off only if focus or zoom changed during the video).
+
 **Run saved capture** processes an earlier capture again in a new run, and
 **Replay frozen SfM input** reruns SfM onward from an earlier run's extracted
 frames. During SfM the view shows the SIFT keypoints, the image-pair match
@@ -60,6 +73,7 @@ Every capture and run gets its own folder, and nothing is overwritten:
 ```text
 files/capture_to_view/
   captures/capture_<time>_<id>/       video.mp4, arcore_poses.txt, sensors.csv, capture.png
+                                      (imported: video.mp4, import.json, capture.png)
   runs/run_<time>_<id>/
     input/capture/                    copy of the capture
     extract/                          images/, frame_priors.txt
@@ -94,6 +108,11 @@ adb shell am start -n org.unclearness.cross3dgs.e2e/org.unclearness.cross3dgs.E2
 
 opens a finished run in the viewer from a chosen registered camera.
 `--ez sfm_preview false` turns off the SfM live preview for new runs.
+`--es sfm_mapper incremental|global`,
+`--es sfm_matching sequential|exhaustive` and
+`--ez shared_intrinsics true|false` set the SfM choices of the run, and
+`--es import_video <path>` starts a run from a video file on the phone
+that the app can read.
 `--es speed_mode quality|normal|fast` sets the speed mode of the run (default
 `fast`, see [../docs/speedup.md](../docs/speedup.md)); the 3DGS settings
 dialog has the same choice, and `optimization_config.speed_mode` in the

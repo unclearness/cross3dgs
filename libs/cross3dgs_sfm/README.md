@@ -8,6 +8,7 @@ in exactly one place.
 |---|---|
 | `include/cross3dgs_sfm.h` | C API: `cross3dgs_sfm_run`, `cross3dgs_sfm_cancel`, log callback, exit codes, live preview |
 | `src/cross3dgs_sfm.cc` | Feature extraction → matching → mapping with the recorded options and AR frame priors |
+| `src/video_metadata.cc` | Focal length from an imported MP4/MOV's metadata (`cross3dgs_sfm_video_focal_35mm`) |
 | `src/sfm_preview.{h,cc}` | Live preview renderer (see below) |
 | `jni/cross3dgs_sfm_jni.cc` | Android-only JNI wrapper for `org.unclearness.cross3dgs.SfmNativeBridge` |
 | `CMakeLists.txt` | Standalone project (iOS or Android only); adds the COLMAP fork from `external/colmap` |
@@ -16,7 +17,7 @@ in exactly one place.
 | `ports/android/`, `ports/ios/` | Per-platform overlay ports: clapack and [OpenBLAS](ports/android/openblas/README.md) for Android, gklib without `system()` for iOS |
 
 COLMAP comes from the `external/colmap` submodule
-(`unclearness/colmap`, branch `android-port`): COLMAP 4.1.1 plus build fixes
+(`unclearness/colmap`, branch `mobile-4.2.1`): COLMAP 4.2.1 plus build fixes
 for Android/iOS (CHOLMOD-free Eigen fallback, Android detection, optional
 OpenGL lookup).
 
@@ -87,8 +88,21 @@ independent repetitions, and record peak memory and thermal/clock state.
 ## Configuration
 
 Changing any option in `src/cross3dgs_sfm.cc` changes the recorded SfM
-configuration of both apps (`ProjectEvidence.kt` names it
-`incremental_colmap_cpu_sift8192_single_camera_v1`). The only per-platform
+configuration of both apps (`pipeline_config.sfm` in the manifest, e.g.
+`incremental_colmap_cpu_sift8192_single_camera_v2`). Per run the apps choose:
+
+| Choice | Values (default first) |
+|---|---|
+| Mapper | incremental, global |
+| Matching (incremental only) | sequential: each frame with the frames 1, 2, 4, 8, ... later; brute force: all pairs. The global mapper uses brute force up to 100 frames, sequential above |
+| Intrinsics | shared by all frames, or one camera per frame |
+
+The camera model is PINHOLE, the one the optimizer reads. Its starting focal
+length is the AR session's, or the one in an imported video's metadata, or
+else 0.85 x the long side, which bundle adjustment then refines (the global
+mapper calibrates the view graph first).
+
+The only per-platform
 difference is that iOS bounds the extraction and matching thread counts by
 `os_proc_available_memory()` to stay under the jetsam limit; Android keeps one
 thread per core. Per-image SIFT features do not depend on the thread count;

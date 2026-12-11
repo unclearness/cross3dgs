@@ -170,7 +170,10 @@ void LivePreview::SetStage(int stage) {
   stop_cv_.notify_all();  // render the new stage without waiting a tick
 }
 
-void LivePreview::SetExpectedPairs(size_t pairs) { expected_pairs_ = pairs; }
+void LivePreview::SetExpectedPairs(size_t pairs, bool exhaustive) {
+  exhaustive_ = exhaustive;
+  expected_pairs_ = pairs;
+}
 
 void LivePreview::OnReconstruction(const colmap::Reconstruction& reconstruction) {
   Model model;
@@ -208,6 +211,7 @@ void LivePreview::OnReconstruction(const colmap::Reconstruction& reconstruction)
   // mean image-down axis (phones are held roughly upright).
   if (down_count >= 2 && down_sum.norm() > 0.9 * down_count) {
     model.down = down_sum.normalized().cast<float>();
+    model.down_is_gravity = true;
   } else if (!model.cameras.empty()) {
     Eigen::Vector3f sum = Eigen::Vector3f::Zero();
     for (const auto& camera : model.cameras) sum += camera.camera_to_world.col(1);
@@ -625,7 +629,8 @@ bool LivePreview::RenderMatching() {
   const size_t expected = expected_pairs_.load();
   ProgressBar(canvas, expected > 0 ? static_cast<double>(verified) / expected : 0.0);
   std::ostringstream caption;
-  caption << "Matching " << WithThousands(verified);
+  caption << (exhaustive_ ? "Brute-force matching " : "Sequential matching ")
+          << WithThousands(verified);
   if (expected > 0) caption << "/" << WithThousands(expected);
   caption << " pairs";
   if (!geometry_inliers.empty()) {
@@ -648,7 +653,13 @@ bool LivePreview::RenderMapping(bool final_frame) {
     std::lock_guard<std::mutex> lock(model_mutex_);
     snapshot = model_;
   }
-  if (!snapshot || (snapshot->points.empty() && snapshot->cameras.empty())) return false;
+  const std::string mapper = global_mapper_ ? "Global SfM " : "Incremental SfM ";
+  if (!snapshot || (snapshot->points.empty() && snapshot->cameras.empty())) {
+    // No model yet: keep the last picture, but name the mapper.
+    if (canvas_.empty() || caption_.rfind(mapper, 0) == 0) return false;
+    caption_ = mapper + "0/" + std::to_string(num_input_images_) + " images\nNo model yet";
+    return true;
+  }
   const Model& model = *snapshot;
   // Robust center and extent: per-axis median of the points; radius covering
   // most points and the cameras.
@@ -758,11 +769,11 @@ bool LivePreview::RenderMapping(bool final_frame) {
   }
   const size_t total = std::max(num_input_images_, model.cameras.size());
   ProgressBar(canvas, total > 0 ? static_cast<double>(model.cameras.size()) / total : 0.0);
-  caption_ = std::string(final_frame ? "Sparse model " : "Incremental SfM ") +
+  const std::string up = model.down_is_gravity ? " \xC2\xB7 up = gravity" : "";
+  caption_ = (final_frame ? "Sparse model " : mapper) +
              std::to_string(model.cameras.size()) + "/" + std::to_string(total) +
              " images \xC2\xB7 " + WithThousands(model.points.size()) + " points\n" +
-             (final_frame ? "Frusta = cameras \xC2\xB7 up = gravity"
-                          : "Frusta = cameras (orange = newest) \xC2\xB7 up = gravity");
+             (final_frame ? "Frusta = cameras" : "Frusta = cameras (orange = newest)") + up;
   return true;
 }
 

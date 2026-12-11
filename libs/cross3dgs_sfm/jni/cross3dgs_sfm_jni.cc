@@ -125,15 +125,22 @@ Java_org_unclearness_cross3dgs_SfmNativeBridge_nativeRun(
     jstring j_workspace,
     jstring j_priors_path,
     jboolean use_global,
+    jint matching,
     jboolean single_camera) {
   const std::string image_path = ToStdString(env, j_image_path);
   const std::string workspace = ToStdString(env, j_workspace);
   const std::string priors_path = ToStdString(env, j_priors_path);
   return cross3dgs_sfm_run(image_path.c_str(), workspace.c_str(),
                            priors_path.c_str(), /*camera_model=*/nullptr,
-                           use_global == JNI_TRUE ? 1 : 0,
+                           use_global == JNI_TRUE ? 1 : 0, matching,
                            single_camera == JNI_TRUE ? 1 : 0, ForwardLog,
                            nullptr);
+}
+
+extern "C" JNIEXPORT jdouble JNICALL
+Java_org_unclearness_cross3dgs_SfmNativeBridge_nativeVideoFocal35mm(
+    JNIEnv* env, jobject /*thiz*/, jstring j_video_path) {
+  return cross3dgs_sfm_video_focal_35mm(ToStdString(env, j_video_path).c_str());
 }
 
 extern "C" JNIEXPORT void JNICALL

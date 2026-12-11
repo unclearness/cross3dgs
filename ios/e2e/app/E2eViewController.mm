@@ -15,6 +15,11 @@
 //   -image_folder <path>       start a run from a folder of JPEGs
 //                              (Documents-relative or absolute), skipping
 //                              capture/extract; no AR priors
+//   -import_video <path>       start a run from a video of another app
+//                              (Documents-relative or absolute); no AR priors
+//   -sfm_mapper incremental|global, -sfm_matching sequential|exhaustive,
+//   -shared_intrinsics YES|NO  SfM settings of the run (default incremental,
+//                              sequential, YES)
 //   -saved_capture <id>        start a run from a sealed capture
 //   -viewer_reference_image <name>  viewer reference camera
 //   -sfm_preview NO            no SfM live preview for new runs (timing
@@ -24,6 +29,8 @@
 #import "E2eViewController.h"
 
 #import <AVFoundation/AVFoundation.h>
+#import <PhotosUI/PhotosUI.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include <algorithm>
 #include <array>
@@ -101,9 +108,9 @@ std::string Std(NSString* value) { return value.UTF8String ?: ""; }
 NSString* SfmStatus(NSString* caption) {
     NSArray<NSArray<NSString*>*>* steps = @[
         @[ @"SIFT ", @"SIFT extraction " ],
-        @[ @"Matching ", @"Feature matching " ],
         @[ @"Incremental SfM ", @"Incremental mapping " ],
-        @[ @"Sparse model ", @"Incremental mapping done " ],
+        @[ @"Global SfM ", @"Global mapping " ],
+        @[ @"Sparse model ", @"Mapping done " ],
     ];
     for (NSArray<NSString*>* step in steps) {
         if ([caption hasPrefix:step[0]]) {
@@ -118,7 +125,7 @@ NSString* SfmStatus(NSString* caption) {
 enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTrainingShotDone, kTrainingShotFailed };
 }  // namespace
 
-@interface E2eViewController () <UIGestureRecognizerDelegate>
+@interface E2eViewController () <UIGestureRecognizerDelegate, PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 @end
 
 @implementation E2eViewController {
@@ -131,6 +138,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     NSString* _preset;
     NSInteger _frameTargetCount;
     NSMutableDictionary* _optimizationConfig;
+    NSDictionary* _sfmConfig;  // E2eSfmConfig
 
     UILabel* _status;
     UIButton* _captureButton;
@@ -138,10 +146,12 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     UIButton* _sfmButton;
     UIButton* _optimizeButton;
     UIButton* _openFinishedButton;
+    UIButton* _importVideoButton;
     UIButton* _savedCaptureButton;
     UIButton* _frozenReplayButton;
     UIButton* _presetButton;
     UIButton* _frameTargetButton;
+    UIButton* _sfmSettingsButton;
     UIButton* _settingsButton;
     UIButton* _viewButton;
     UIButton* _resetViewButton;
@@ -241,8 +251,33 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
         }
         _optimizationConfig[@"speed_mode"] = launchSpeedMode;
     }
+    NSMutableDictionary* sfmConfig = [E2eSfmConfig(_manifest[@"sfm_config"]) mutableCopy];
+    BOOL launchSfmConfig = NO;
+    for (NSString* key in @[ @"mapper", @"matching" ]) {
+        NSString* value = [[args stringForKey:[@"sfm_" stringByAppendingString:key]] lowercaseString];
+        if (value == nil) continue;
+        sfmConfig[key] = value;
+        launchSfmConfig = YES;
+        if (![E2eSfmConfig(sfmConfig)[key] isEqualToString:value]) {
+            NSLog(@"-sfm_%@ has an unknown value: %@", key, value);
+            abort();
+        }
+    }
+    if ([args objectForKey:@"shared_intrinsics"] != nil) {
+        sfmConfig[@"shared_intrinsics"] = @([args boolForKey:@"shared_intrinsics"]);
+        launchSfmConfig = YES;
+    }
+    _sfmConfig = E2eSfmConfig(sfmConfig);
+    if (_manifest != nil && launchSfmConfig &&
+        [@[ @"capture", @"extract", @"sfm" ] containsObject:_manifest[@"stage"]]) {
+        // So that a run resumed at an unstarted SfM stage uses them too.
+        _manifest[@"sfm_config"] = _sfmConfig;
+        _manifest[@"pipeline_config"] = [self pipelineConfig];
+        [_workspace saveManifest:_manifest];
+    }
     if (_manifest == nil) {
-        _manifest = E2eNewManifest(requested, _preset, _frameTargetCount, _optimizationConfig, E2eEnvironment());
+        _manifest = E2eNewManifest(requested, _preset, _frameTargetCount, _optimizationConfig, _sfmConfig,
+                                   E2eEnvironment());
         _manifest[@"pipeline_config"] = [self pipelineConfig];
         [_workspace saveManifest:_manifest];
     }
@@ -282,7 +317,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
 - (NSDictionary*)pipelineConfig {
     NSUserDefaults* args = NSUserDefaults.standardUserDefaults;
     const BOOL preview = [args objectForKey:@"sfm_preview"] == nil || [args boolForKey:@"sfm_preview"];
-    return E2ePipelineConfig(_frameTargetCount, _optimizationConfig, _preset, kTileBinCapacity, preview);
+    return E2ePipelineConfig(_frameTargetCount, _optimizationConfig, _preset, kTileBinCapacity, preview, _sfmConfig);
 }
 
 - (NSString*)stage {
@@ -348,10 +383,12 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     _sfmButton = [self button:@"SfM" action:@selector(runSfm)];
     _optimizeButton = [self button:@"Optimize" action:@selector(runOptimization)];
     _openFinishedButton = [self button:@"Open finished run" action:@selector(chooseFinishedRun)];
+    _importVideoButton = [self button:@"Import video" action:@selector(chooseVideo)];
     _savedCaptureButton = [self button:@"Run saved capture" action:@selector(chooseSavedCapture)];
     _frozenReplayButton = [self button:@"Replay frozen SfM input" action:@selector(chooseFrozenReplay)];
     _presetButton = [self button:@"" action:@selector(togglePreset)];
     _frameTargetButton = [self button:@"" action:@selector(showFrameTargetDialog)];
+    _sfmSettingsButton = [self button:@"" action:@selector(showSfmSettings)];
     _settingsButton = [self button:@"" action:@selector(showOptimizationSettings)];
     _viewButton = [self button:@"View result" action:@selector(prepareViewerAndRender)];
     _resetViewButton = [self button:@"Reset view" action:@selector(resetView)];
@@ -396,9 +433,10 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     UIStackView* stack = [[UIStackView alloc] initWithArrangedSubviews:@[
         _status,
         [self row:@[ _captureButton, _extractButton, _sfmButton, _optimizeButton ]],
-        [self row:@[ _openFinishedButton, _savedCaptureButton ]],
-        [self row:@[ _frozenReplayButton, _presetButton ]],
-        [self row:@[ _frameTargetButton, _settingsButton ]],
+        [self row:@[ _importVideoButton, _openFinishedButton ]],
+        [self row:@[ _savedCaptureButton, _frozenReplayButton ]],
+        [self row:@[ _presetButton, _frameTargetButton ]],
+        [self row:@[ _sfmSettingsButton, _settingsButton ]],
         _progress,
         _surface,
         [self row:@[ _viewButton, _resetViewButton, _cancelButton, _shareButton ]],
@@ -430,6 +468,14 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     [self setTitle:[NSString stringWithFormat:@"Preset: %@", _preset.uppercaseString] ofButton:_presetButton];
     [self setTitle:[NSString stringWithFormat:@"Extract frames: %ld", (long)_frameTargetCount]
           ofButton:_frameTargetButton];
+    const BOOL globalMapper = [_sfmConfig[@"mapper"] isEqualToString:@"global"];
+    [self setTitle:[NSString stringWithFormat:@"SfM %@%@%@", [_sfmConfig[@"mapper"] uppercaseString],
+                                              globalMapper ? @""
+                                              : [_sfmConfig[@"matching"] isEqualToString:@"exhaustive"]
+                                                      ? @" brute force"
+                                                      : @" sequential",
+                                              [_sfmConfig[@"shared_intrinsics"] boolValue] ? @"" : @" per-image K"]
+          ofButton:_sfmSettingsButton];
     // Speed mode first, so a truncated label still shows it.
     [self setTitle:[NSString stringWithFormat:@"3DGS %@ %@it %ldk SH%@ %@",
                                               E2eSpeedMode(_optimizationConfig).uppercaseString,
@@ -447,10 +493,12 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     const BOOL idle = !_busy;
     _captureButton.enabled = idle;
     _openFinishedButton.enabled = idle;
+    _importVideoButton.enabled = idle;
     _savedCaptureButton.enabled = idle;
     _frozenReplayButton.enabled = idle;
     _presetButton.enabled = idle;
     _frameTargetButton.enabled = idle;
+    _sfmSettingsButton.enabled = idle;
     _settingsButton.enabled = idle;
     _extractButton.enabled = idle && [stage isEqualToString:@"extract"] && [manager fileExistsAtPath:_workspace.videoFile];
     _sfmButton.enabled = idle && [stage isEqualToString:@"sfm"] && E2eDirectoryHasFiles(_workspace.sourceImages);
@@ -539,6 +587,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
         manifest[@"preset"] = self->_preset;
         manifest[@"frame_target_count"] = @(self->_frameTargetCount);
         manifest[@"optimization_config"] = [self->_optimizationConfig mutableCopy];
+        manifest[@"sfm_config"] = self->_sfmConfig;
         manifest[@"pipeline_config"] = [self pipelineConfig];
     }];
 }
@@ -573,6 +622,46 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
         [self refresh];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+
+// One sheet per question: the mapper with its matching, then the intrinsics.
+- (void)showSfmSettings {
+    UIAlertController* sheet = [UIAlertController
+            alertControllerWithTitle:@"SfM settings"
+                             message:@"Sequential matches each frame with frames nearby in time (fast); brute force "
+                                     @"matches every pair (slow)."
+                      preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSArray<NSString*>*>* choices = @[
+        @[ @"Incremental, sequential matching", @"incremental", @"sequential" ],
+        @[ @"Incremental, brute-force matching", @"incremental", @"exhaustive" ],
+        @[ @"Global", @"global", _sfmConfig[@"matching"] ],
+    ];
+    for (NSArray<NSString*>* choice in choices) {
+        const BOOL selected = [choice[1] isEqualToString:_sfmConfig[@"mapper"]] &&
+                              [choice[2] isEqualToString:_sfmConfig[@"matching"]];
+        NSString* title = selected ? [@"✓ " stringByAppendingString:choice[0]] : choice[0];
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
+            [self setSfmValues:@{ @"mapper" : choice[1], @"matching" : choice[2] }];
+        }]];
+    }
+    const BOOL shared = [_sfmConfig[@"shared_intrinsics"] boolValue];
+    [sheet addAction:[UIAlertAction actionWithTitle:shared ? @"Shared intrinsics: ON (tap to turn off)"
+                                                           : @"Shared intrinsics: OFF (tap to turn on)"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction*) {
+        [self setSfmValues:@{ @"shared_intrinsics" : @(!shared) }];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = _sfmSettingsButton;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)setSfmValues:(NSDictionary*)values {
+    NSMutableDictionary* config = [_sfmConfig mutableCopy];
+    [config addEntriesFromDictionary:values];
+    _sfmConfig = E2eSfmConfig(config);
+    [self persistPendingConfiguration];
+    [self refresh];
 }
 
 - (void)showOptimizationSettings {
@@ -630,7 +719,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     NSString* runId = E2eUniqueId(@"run");
     E2eWorkspace* workspace = [E2eWorkspace openInRunsRoot:_runsRoot runId:runId];
     NSMutableDictionary* manifest =
-            E2eNewManifest(runId, _preset, _frameTargetCount, _optimizationConfig, E2eEnvironment());
+            E2eNewManifest(runId, _preset, _frameTargetCount, _optimizationConfig, _sfmConfig, E2eEnvironment());
     manifest[@"pipeline_config"] = [self pipelineConfig];
     [workspace saveManifest:manifest];
     @synchronized(self) {
@@ -691,6 +780,121 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     [self presentViewController:controller animated:YES completion:nil];
 }
 
+#pragma mark - Video import
+
+- (void)chooseVideo {
+    if ([self refuseWhileRunning]) return;
+    UIAlertController* sheet = [UIAlertController alertControllerWithTitle:@"Import video"
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Photos" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
+        PHPickerConfiguration* config = [[PHPickerConfiguration alloc] init];
+        config.filter = PHPickerFilter.videosFilter;
+        config.selectionLimit = 1;
+        // The original file: transcoding would cost time, quality and metadata.
+        config.preferredAssetRepresentationMode = PHPickerConfigurationAssetRepresentationModeCurrent;
+        PHPickerViewController* picker = [[PHPickerViewController alloc] initWithConfiguration:config];
+        picker.delegate = self;
+        [self presentViewController:picker animated:YES completion:nil];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Files" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
+        UIDocumentPickerViewController* picker =
+                [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[ UTTypeMovie ] asCopy:YES];
+        picker.delegate = self;
+        [self presentViewController:picker animated:YES completion:nil];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = _importVideoButton;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)picker:(PHPickerViewController*)picker didFinishPicking:(NSArray<PHPickerResult*>*)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    NSItemProvider* provider = results.firstObject.itemProvider;
+    if (provider == nil) return;
+    // Fetching the file can take a while (iCloud), so it counts as a stage.
+    _activeStages++;
+    [self setBusy:YES message:@"Importing video"];
+    E2eCaptureStore* store = _captureStore;
+    [provider loadFileRepresentationForTypeIdentifier:UTTypeMovie.identifier
+                                    completionHandler:^(NSURL* url, NSError* error) {
+        // The file exists only during this call.
+        NSString* message = error.localizedDescription ?: @"the video is not available";
+        E2eCaptureRecord* capture = nil;
+        if (url != nil) capture = [E2eViewController importVideoFile:url.path store:store error:&message];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self finishVideoImport:capture error:message];
+        });
+    }];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController*)controller didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
+    if (urls.firstObject != nil) [self importVideoAtPath:urls.firstObject.path];
+}
+
+- (void)importVideoAtPath:(NSString*)path {
+    _activeStages++;
+    [self setBusy:YES message:@"Importing video"];
+    E2eCaptureStore* store = _captureStore;
+    dispatch_async(_stageQueue, ^{
+        NSString* message = nil;
+        E2eCaptureRecord* capture = [E2eViewController importVideoFile:path store:store error:&message];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self finishVideoImport:capture error:message];
+        });
+    });
+}
+
+// Any thread. Copies the video into a new sealed capture; it has no AR poses,
+// so SfM gets no position or gravity priors.
++ (nullable E2eCaptureRecord*)importVideoFile:(NSString*)path
+                                        store:(E2eCaptureStore*)store
+                                        error:(NSString**)message {
+    E2eCaptureRecord* capture = nil;
+    NSString* failure = nil;
+    @autoreleasepool {
+        @try {
+            capture = [store create];
+            NSError* error = nil;
+            if (![NSFileManager.defaultManager copyItemAtPath:path toPath:capture.videoFile error:&error]) {
+                [NSException raise:@"import" format:@"%@", error.localizedDescription];
+            }
+            CGImageRef preview = [E2eFrameExtractor copySharpestPreviewFrame:capture.videoFile];
+            if (preview == nullptr) [NSException raise:@"import" format:@"this device cannot decode the video"];
+            const BOOL written = E2eWritePng(preview, capture.screenshotFile);
+            CGImageRelease(preview);
+            if (!written) [NSException raise:@"import" format:@"failed to write the preview image"];
+            NSData* json = [NSJSONSerialization dataWithJSONObject:@{
+                @"schema_version" : @1,
+                @"source_name" : path.lastPathComponent,
+                @"imported_at_epoch_ms" : @((long long)(NSDate.date.timeIntervalSince1970 * 1000.0)),
+            } options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
+            if (![json writeToFile:capture.importFile options:NSDataWritingWithoutOverwriting error:&error]) {
+                [NSException raise:@"import" format:@"%@", error.localizedDescription];
+            }
+            NSString* sealError = [capture seal];
+            if (sealError != nil) [NSException raise:@"import" format:@"%@", sealError];
+        } @catch (NSException* exception) {
+            failure = exception.reason ?: exception.name;
+            if (capture != nil) [NSFileManager.defaultManager removeItemAtPath:capture.root error:nil];
+            capture = nil;
+        }
+    }
+    if (failure != nil && message != nullptr) *message = failure;
+    return capture;
+}
+
+- (void)finishVideoImport:(nullable E2eCaptureRecord*)capture error:(nullable NSString*)message {
+    _activeStages--;
+    if (capture == nil) {
+        [self setBusy:NO message:nil];
+        [self appendLog:[@"Video import failed: " stringByAppendingString:message ?: @"unknown error"]];
+        [self alert:@"Video import failed" message:message ?: @"unknown error"];
+        return;
+    }
+    [self beginRunFromCapture:capture source:@"imported_video" result:nil];
+}
+
 - (void)chooseSavedCapture {
     if ([self refuseWhileRunning]) return;
     NSArray<E2eCaptureRecord*>* captures = [_captureStore listComplete];
@@ -715,6 +919,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
 - (void)beginRunFromCapture:(E2eCaptureRecord*)capture source:(NSString*)source result:(nullable E2eCaptureResult*)result {
     NSString* sealError = [capture seal];
     if (sealError != nil) {
+        [self setBusy:NO message:nil];
         [self alert:@"Capture unusable" message:sealError];
         return;
     }
@@ -722,17 +927,19 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     @try {
         [_workspace requireEmpty:_workspace.captureDir label:@"run capture input"];
     } @catch (NSException* exception) {
+        [self setBusy:NO message:nil];
         [self alert:@"Run not empty" message:exception.reason];
         return;
     }
     NSFileManager* manager = NSFileManager.defaultManager;
     NSError* error = nil;
-    for (NSString* name in @[ @"video.mp4", @"arkit_poses.txt", @"sensors.csv", @"capture.png", @"capture_manifest.json" ]) {
+    for (NSString* file in [[capture requiredFiles] arrayByAddingObject:capture.manifestFile]) {
+        NSString* name = file.lastPathComponent;
         if (![manager copyItemAtPath:[capture.root stringByAppendingPathComponent:name]
                               toPath:[_workspace.captureDir stringByAppendingPathComponent:name]
                                error:&error]) {
             [self recordFailure:[NSString stringWithFormat:@"failed to copy %@: %@", name, error.localizedDescription]];
-            [self refresh];
+            [self setBusy:NO message:nil];
             return;
         }
     }
@@ -748,7 +955,10 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
         manifest[@"preset"] = self->_preset;
         manifest[@"optimization_config"] = [self->_optimizationConfig mutableCopy];
         manifest[@"frame_target_count"] = @(self->_frameTargetCount);
-        manifest[@"pipeline_config"] = [self pipelineConfig];
+        manifest[@"sfm_config"] = self->_sfmConfig;
+        NSMutableDictionary* config = [[self pipelineConfig] mutableCopy];
+        if ([NSFileManager.defaultManager fileExistsAtPath:capture.importFile]) config[@"capture_api"] = @"imported_video";
+        manifest[@"pipeline_config"] = config;
         if (result != nil) {
             NSMutableDictionary* times = [manifest[@"stage_times_ms"] mutableCopy];
             times[@"capture"] = @(result.durationMs);
@@ -793,12 +1003,20 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
             NSError* error = nil;
             NSString* poses = [NSFileManager.defaultManager fileExistsAtPath:workspace.rawPosesFile]
                                       ? workspace.rawPosesFile : nil;
+            double focal35mm = 0;
+            if (poses == nil) {
+                focal35mm = cross3dgs_sfm_video_focal_35mm(workspace.videoFile.fileSystemRepresentation);
+                [self appendLog:focal35mm > 0
+                        ? [NSString stringWithFormat:@"Video metadata: focal length %g mm (35 mm equivalent)", focal35mm]
+                        : @"Video metadata has no focal length; SfM estimates it"];
+            }
             E2eExtractionResult* result = [E2eFrameExtractor
                     extractVideo:workspace.videoFile
                            toDir:workspace.sourceImages
                     targetFrames:target
                        posesPath:poses
                       priorsPath:workspace.framePriorsFile
+                       focal35mm:focal35mm
                         progress:^(NSInteger done, NSInteger total) {
                             // The frame this window just picked (frame_%04ld.jpg of
                             // window done - 1), if it picked one.
@@ -1021,12 +1239,13 @@ static void SfmLog(const char* line, void* user) {
                      : stage == CROSS3DGS_SFM_STAGE_MATCHING ? kMatchingScreenshotStage
                                                              : nil;
     if (shot == nil || [_previewShotsRequested containsObject:shot]) return;
-    // The captions start "SIFT done/total" and "Matching done/total pairs",
+    // The captions start "SIFT done/total" and "Sequential matching
+    // done/total pairs" or "Brute-force matching ...",
     // with thousands separators (sfm_preview.cc).
     const char* plain = [caption stringByReplacingOccurrencesOfString:@"," withString:@""].UTF8String;
     long long done = 0, total = 0;
     const int parsed = stage == CROSS3DGS_SFM_STAGE_FEATURES ? sscanf(plain, "SIFT %lld/%lld", &done, &total)
-                                                             : sscanf(plain, "Matching %lld/%lld", &done, &total);
+                                                             : sscanf(plain, "%*s matching %lld/%lld", &done, &total);
     if (parsed != 2 || total <= 0 || done * 2 < total) return;
     [_previewShotsRequested addObject:shot];
     [self captureStageScreenshot:shot surfaceImage:nil required:NO completion:^(BOOL ok) {
@@ -1056,7 +1275,12 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
 - (void)runSfm {
     if (![self.stage isEqualToString:@"sfm"]) return;
     [E2eTelemetry setStage:@"sfm"];
-    [self setBusy:YES message:@"SfM: Running incremental reconstruction"];
+    NSDictionary* sfmConfig;
+    @synchronized(self) {
+        sfmConfig = E2eSfmConfig(_manifest[@"sfm_config"]);
+    }
+    const BOOL globalMapper = [sfmConfig[@"mapper"] isEqualToString:@"global"];
+    [self setBusy:YES message:[NSString stringWithFormat:@"SfM: Running %@ reconstruction", sfmConfig[@"mapper"]]];
     _previewShotsRequested = [NSMutableSet set];
     E2eWorkspace* workspace = _workspace;
     // Preview size: the surface in pixels, longest side capped like the viewer.
@@ -1085,16 +1309,24 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
                                                      attributes:nil error:nil];
             NSString* priors = [NSFileManager.defaultManager fileExistsAtPath:workspace.framePriorsFile]
                                        ? workspace.framePriorsFile : nil;
-            [self appendLog:priors ? @"Running incremental COLMAP with ARKit priors" : @"Running incremental COLMAP"];
-            // Without an AR intrinsics prior COLMAP would pick SIMPLE_RADIAL,
-            // which the optimizer rejects; ask for PINHOLE instead.
+            // The global mapper needs a well connected view graph, so it does
+            // not offer the choice of matching.
+            const int matching = globalMapper ? CROSS3DGS_SFM_MATCHING_AUTO
+                                 : [sfmConfig[@"matching"] isEqualToString:@"exhaustive"]
+                                         ? CROSS3DGS_SFM_MATCHING_EXHAUSTIVE
+                                         : CROSS3DGS_SFM_MATCHING_SEQUENTIAL;
+            const BOOL shared = [sfmConfig[@"shared_intrinsics"] boolValue];
+            [self appendLog:[NSString stringWithFormat:@"Running %@ COLMAP, %@ matching, %@ intrinsics",
+                                                       sfmConfig[@"mapper"],
+                                                       globalMapper ? @"auto" : sfmConfig[@"matching"],
+                                                       shared ? @"shared" : @"per-image"]];
             if (preview) {
                 cross3dgs_sfm_set_preview(SfmPreview, (__bridge void*)self, previewWidth, previewHeight);
             }
             const int exit = cross3dgs_sfm_run(workspace.sourceImages.fileSystemRepresentation,
                                                workspace.sfmWorkspace.fileSystemRepresentation,
                                                priors ? priors.fileSystemRepresentation : nullptr,
-                                               priors ? nullptr : "PINHOLE", 0, 1, SfmLog,
+                                               nullptr, globalMapper ? 1 : 0, matching, shared ? 1 : 0, SfmLog,
                                                (__bridge void*)self);
             // No preview frame arrives after the run returns.
             cross3dgs_sfm_set_preview(nullptr, nullptr, 0, 0);
@@ -1190,7 +1422,13 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
     [self updateManifest:^(NSMutableDictionary* manifest) {
         manifest[@"preset"] = self->_preset;
         manifest[@"optimization_config"] = [self->_optimizationConfig mutableCopy];
-        manifest[@"pipeline_config"] = [self pipelineConfig];
+        // What already ran keeps its record.
+        NSMutableDictionary* config = [[self pipelineConfig] mutableCopy];
+        NSDictionary* earlier = manifest[@"pipeline_config"];
+        for (NSString* key in earlier) {
+            if ([key hasPrefix:@"sfm"] || [key isEqualToString:@"capture_api"]) config[key] = earlier[key];
+        }
+        manifest[@"pipeline_config"] = config;
         manifest[@"last_error"] = NSNull.null;
     }];
     auto& engine = cross3dgs_ios::Engine::instance();
@@ -1244,9 +1482,12 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
         [weakSelf showSurfaceImage:ImageFromRgba(image)];
     };
     callbacks.training_preview_layout = [weakSelf](const cross3dgs::TrainingPreviewLayout& layout) {
+        // A block captures a reference as a reference, and the engine's layout
+        // is gone by the time this one runs.
+        const cross3dgs::TrainingPreviewLayout copy = layout;
         dispatch_async(dispatch_get_main_queue(), ^{
             E2eViewController* strongSelf = weakSelf;
-            if (strongSelf != nil) strongSelf->_trainingLayout = layout;
+            if (strongSelf != nil) strongSelf->_trainingLayout = copy;
         });
     };
     callbacks.finished = [weakSelf](int exitCode, const std::string& message, const std::string&) {
@@ -1617,6 +1858,7 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
     _preset = manifest[@"preset"];
     _frameTargetCount = [manifest[@"frame_target_count"] integerValue];
     _optimizationConfig = [manifest[@"optimization_config"] mutableCopy];
+    _sfmConfig = E2eSfmConfig(manifest[@"sfm_config"]);
     _log.text = @"";
     [self refresh];
     [self prepareViewerAndRender];
@@ -1693,6 +1935,7 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
         manifest[@"position_prior_count"] = sourceManifest[@"position_prior_count"];
         manifest[@"gravity_prior_count"] = sourceManifest[@"gravity_prior_count"];
         manifest[@"intrinsics_prior_present"] = sourceManifest[@"intrinsics_prior_present"];
+        manifest[@"sfm_config"] = self->_sfmConfig;
         NSMutableDictionary* config = [[self pipelineConfig] mutableCopy];
         config[@"sfm_input_replayed_from_run"] = source.root.lastPathComponent;
         manifest[@"pipeline_config"] = config;
@@ -1728,6 +1971,7 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
         manifest[@"extracted_frames"] = @(images.count);
         manifest[@"preset"] = self->_preset;
         manifest[@"optimization_config"] = [self->_optimizationConfig mutableCopy];
+        manifest[@"sfm_config"] = self->_sfmConfig;
         manifest[@"pipeline_config"] = [self pipelineConfig];
     }];
     [self appendLog:[NSString stringWithFormat:@"Run %@ from image folder %@ (%lu images)",
@@ -1762,6 +2006,12 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
     if (folder.length > 0) {
         if (!folder.isAbsolutePath) folder = [documents stringByAppendingPathComponent:folder];
         [self beginRunFromImageFolder:folder];
+        return;
+    }
+    NSString* video = [args stringForKey:@"import_video"];
+    if (video.length > 0) {
+        if (!video.isAbsolutePath) video = [documents stringByAppendingPathComponent:video];
+        [self importVideoAtPath:video];
         return;
     }
     NSString* capture = [args stringForKey:@"saved_capture"];

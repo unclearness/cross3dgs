@@ -100,6 +100,62 @@ data class OptimizationConfig(
     }
 }
 
+enum class SfmMapper { INCREMENTAL, GLOBAL }
+
+/** CROSS3DGS_SFM_MATCHING_* in cross3dgs_sfm.h. */
+enum class SfmMatching(val nativeValue: Int, val pairing: String) {
+    SEQUENTIAL(0, "sequential"),
+    EXHAUSTIVE(1, "exhaustive"),
+    AUTO(2, "exhaustive_le_100_else_sequential"),
+}
+
+data class SfmConfig(
+    val mapper: SfmMapper = SfmMapper.INCREMENTAL,
+    /** Choice for the incremental mapper; see [effectiveMatching]. */
+    val matching: SfmMatching = SfmMatching.SEQUENTIAL,
+    /** One set of camera intrinsics for all frames, or one per frame. */
+    val sharedIntrinsics: Boolean = true,
+) {
+    // The global mapper needs a well connected view graph, so it does not
+    // offer the choice.
+    val effectiveMatching: SfmMatching
+        get() = if (mapper == SfmMapper.GLOBAL) SfmMatching.AUTO else matching
+
+    fun summary(): String = buildString {
+        append(mapper.name.lowercase())
+        if (mapper == SfmMapper.INCREMENTAL) append(' ').append(matching.name.lowercase())
+        append(if (sharedIntrinsics) " shared-intrinsics" else " per-image-intrinsics")
+    }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("mapper", mapper.name.lowercase())
+        put("matching", matching.name.lowercase())
+        put("shared_intrinsics", sharedIntrinsics)
+    }
+
+    companion object {
+        /** Null for an unknown name. */
+        fun mapperOf(name: String): SfmMapper? =
+            SfmMapper.entries.firstOrNull { it.name.equals(name, ignoreCase = true) }
+
+        fun matchingOf(name: String): SfmMatching? =
+            SfmMatching.entries.firstOrNull { it.name.equals(name, ignoreCase = true) }
+
+        // Manifests written before these modes hold none; a new run from them
+        // uses the defaults.
+        fun fromJson(json: JSONObject?): SfmConfig {
+            val fallback = SfmConfig()
+            if (json == null) return fallback
+            return SfmConfig(
+                mapper = mapperOf(json.optString("mapper")) ?: fallback.mapper,
+                matching = matchingOf(json.optString("matching")) ?: fallback.matching,
+                sharedIntrinsics = json.optBoolean(
+                    "shared_intrinsics", fallback.sharedIntrinsics),
+            )
+        }
+    }
+}
+
 /**
  * Raw per-frame viewer timings from the deterministic post-evidence orbit
  * sweep, plus the derived summary. Times cover one `renderOrbit` host call
@@ -163,6 +219,7 @@ data class ProjectManifest(
     val stage: PipelineStage = PipelineStage.CAPTURE,
     val preset: OptimizationPreset = OptimizationPreset.DEMO,
     val optimizationConfig: OptimizationConfig = OptimizationConfig(),
+    val sfmConfig: SfmConfig = SfmConfig(),
     val captureSource: String = "",
     val imageDirectory: String = "training/images",
     val sparseDirectory: String = "training/sparse/0",
@@ -193,6 +250,7 @@ data class ProjectManifest(
         put("stage", stage.name.lowercase())
         put("preset", preset.name.lowercase())
         put("optimization_config", optimizationConfig.toJson())
+        put("sfm_config", sfmConfig.toJson())
         put("capture_source", captureSource)
         put("image_directory", imageDirectory)
         put("sparse_directory", sparseDirectory)
@@ -234,6 +292,7 @@ data class ProjectManifest(
                 preset = preset,
                 optimizationConfig = OptimizationConfig.fromJson(
                     json.optJSONObject("optimization_config"), preset),
+                sfmConfig = SfmConfig.fromJson(json.optJSONObject("sfm_config")),
                 captureSource = json.optString("capture_source", ""),
                 imageDirectory = json.optString(
                     "image_directory", "training/images"),
@@ -348,19 +407,20 @@ class CaptureRecord(val root: File) {
     val sensorFile = File(root, "sensors.csv")
     val screenshotFile = File(root, "capture.png")
     val manifestFile = File(root, "capture_manifest.json")
+    /** Present instead of the AR files when the video came from another app. */
+    val importFile = File(root, IMPORT_FILE)
+    val isImported: Boolean get() = importFile.isFile
+
+    /** The files a sealed capture must hold. */
+    fun requiredFiles(): List<File> = if (isImported) {
+        listOf(videoFile, importFile, screenshotFile)
+    } else {
+        listOf(videoFile, rawArcorePosesFile, sensorFile, screenshotFile)
+    }
 
     fun requireComplete() {
-        check(videoFile.isFile && videoFile.length() > 0) {
-            "capture $id has no video.mp4"
-        }
-        check(rawArcorePosesFile.isFile && rawArcorePosesFile.length() > 0) {
-            "capture $id has no arcore_poses.txt"
-        }
-        check(sensorFile.isFile && sensorFile.length() > 0) {
-            "capture $id has no sensors.csv"
-        }
-        check(screenshotFile.isFile && screenshotFile.length() > 0) {
-            "capture $id has no capture.png"
+        requiredFiles().forEach { file ->
+            check(file.isFile && file.length() > 0) { "capture $id has no ${file.name}" }
         }
     }
 
@@ -385,11 +445,15 @@ class CaptureRecord(val root: File) {
                 "capture artifact SHA-256 mismatch: $name"
             }
         }
-        listOf(videoFile, rawArcorePosesFile, sensorFile, screenshotFile).forEach { required ->
+        requiredFiles().forEach { required ->
             check(hashes.has(required.name)) {
                 "capture inventory is missing ${required.name}"
             }
         }
+    }
+
+    companion object {
+        const val IMPORT_FILE = "import.json"
     }
 }
 
@@ -411,13 +475,21 @@ class CaptureStore(private val root: File) {
         check(bundle.isDirectory) { "capture bundle is not a directory: $bundle" }
         val sourceVideo = firstFile(bundle, "video.mp4", "capture/video.mp4", "input/capture/video.mp4")
             ?: error("capture bundle has no video.mp4")
+        val sourceImport = firstFile(
+            bundle, CaptureRecord.IMPORT_FILE, "capture/${CaptureRecord.IMPORT_FILE}",
+            "input/capture/${CaptureRecord.IMPORT_FILE}",
+        )
         val sourcePoses = firstFile(
             bundle, "arcore_poses.txt", "capture/arcore_poses.txt",
             "input/capture/arcore_poses.txt",
-        ) ?: error("capture bundle has no arcore_poses.txt")
+        )
+        check(sourcePoses != null || sourceImport != null) {
+            "capture bundle has no arcore_poses.txt"
+        }
         val record = create()
         sourceVideo.copyTo(record.videoFile, overwrite = false)
-        sourcePoses.copyTo(record.rawArcorePosesFile, overwrite = false)
+        sourcePoses?.copyTo(record.rawArcorePosesFile, overwrite = false)
+        sourceImport?.copyTo(record.importFile, overwrite = false)
         firstFile(bundle, "sensors.csv", "capture/sensors.csv", "input/capture/sensors.csv")
             ?.copyTo(record.sensorFile, overwrite = false)
         firstFile(bundle, "capture.png", "capture/capture.png", "input/capture/capture.png")

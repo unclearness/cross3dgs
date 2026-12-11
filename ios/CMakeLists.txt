@@ -174,6 +174,7 @@ if(CROSS_3DGS_IOS_SFM_LIBRARY)
         "-framework CoreMotion"
         "-framework CoreVideo"
         "-framework ImageIO"
+        "-framework PhotosUI"
         "-framework SceneKit"
         "-framework UniformTypeIdentifiers"
         "-framework Metal"

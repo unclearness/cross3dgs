@@ -18,21 +18,41 @@ enum {
     CROSS3DGS_SFM_CANCELED = 3,
 };
 
+// Which image pairs are matched.
+enum {
+    // Each image with the ones 1, 2, 4, 8, ... places after it in name
+    // (capture) order.
+    CROSS3DGS_SFM_MATCHING_SEQUENTIAL = 0,
+    // Every pair (brute force); the time grows with the square of the count.
+    CROSS3DGS_SFM_MATCHING_EXHAUSTIVE = 1,
+    // Exhaustive up to 100 images, sequential above.
+    CROSS3DGS_SFM_MATCHING_AUTO = 2,
+};
+
 // Runs feature extraction, matching and mapping on the JPEGs in image_path and
 // writes workspace/database.db plus workspace/sparse/<n>/. priors_path may be
 // NULL or empty; otherwise it is the frame_priors.txt written by frame
-// extraction. camera_model may be NULL (COLMAP's default, or PINHOLE when the
-// priors carry intrinsics) or a COLMAP model name for inputs without AR
-// priors; the optimizer consumes PINHOLE cameras only. log receives every
-// COLMAP log line (from worker threads).
+// extraction, whose intrinsics and per-frame priors are each optional.
+// camera_model may be NULL (PINHOLE, the only model the optimizer consumes) or
+// a COLMAP model name; intrinsics in the priors always mean PINHOLE.
+// use_global selects the global mapper over the incremental one, matching is
+// one of CROSS3DGS_SFM_MATCHING_*, and single_camera != 0 shares one set of
+// intrinsics between all images (0 = one camera per image). log receives
+// every COLMAP log line (from worker threads).
 int cross3dgs_sfm_run(const char* image_path,
                       const char* workspace_path,
                       const char* priors_path,
                       const char* camera_model,
                       int use_global,
+                      int matching,
                       int single_camera,
                       cross3dgs_sfm_log_fn log,
                       void* log_user_data);
+
+// The 35 mm equivalent focal length an MP4/MOV file records in its metadata
+// (iPhones do), or 0 when it records none. The focal length in pixels is
+// about this / 35 * the longer image side, COLMAP's rule for EXIF.
+double cross3dgs_sfm_video_focal_35mm(const char* video_path);
 
 // Requests cancellation of the active run; safe from any thread.
 void cross3dgs_sfm_cancel(void);
