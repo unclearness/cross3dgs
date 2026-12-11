@@ -22,6 +22,22 @@ NSError* MakeError(NSString* message) {
                            userInfo:@{NSLocalizedDescriptionKey : message}];
 }
 
+CGImageRef CopyAsSrgb(CGImageRef image) {
+    const size_t width = CGImageGetWidth(image);
+    const size_t height = CGImageGetHeight(image);
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef context = CGBitmapContextCreate(
+            nullptr, width, height, 8, 0, srgb,
+            static_cast<uint32_t>(kCGImageAlphaNoneSkipLast) | static_cast<uint32_t>(kCGBitmapByteOrder32Big));
+    CGColorSpaceRelease(srgb);
+    if (context == nullptr) return nullptr;
+    CGContextSetBlendMode(context, kCGBlendModeCopy);
+    CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
+    CGImageRef converted = CGBitmapContextCreateImage(context);
+    CGContextRelease(context);
+    return converted;
+}
+
 BOOL WriteImage(CGImageRef image, NSString* path, CFStringRef type,
                 NSDictionary* options) {
     NSURL* url = [NSURL fileURLWithPath:path];
@@ -97,8 +113,20 @@ BOOL E2eWritePng(CGImageRef image, NSString* path) {
 }
 
 BOOL E2eWriteJpeg(CGImageRef image, NSString* path, double quality) {
-    return WriteImage(image, path, (__bridge CFStringRef)UTTypeJPEG.identifier,
-                      @{(__bridge NSString*)kCGImageDestinationLossyCompressionQuality : @(quality)});
+    // The trainer ignores the JPEG's color profile, so a wide-gamut frame (an
+    // HDR video decodes to BT.2020) has to become sRGB here, or it trains dark
+    // and pale.
+    CGImageRef converted = nullptr;
+    CGColorSpaceRef space = CGImageGetColorSpace(image);
+    if (space != nullptr && (CGColorSpaceIsWideGamutRGB(space) || CGColorSpaceUsesITUR_2100TF(space))) {
+        converted = CopyAsSrgb(image);
+        if (converted == nullptr) return NO;
+    }
+    const BOOL ok = WriteImage(converted != nullptr ? converted : image, path,
+                               (__bridge CFStringRef)UTTypeJPEG.identifier,
+                               @{(__bridge NSString*)kCGImageDestinationLossyCompressionQuality : @(quality)});
+    CGImageRelease(converted);
+    return ok;
 }
 
 @implementation E2eExtractionResult
