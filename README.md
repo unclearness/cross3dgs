@@ -12,6 +12,7 @@
 <p align="center">
   <a href="https://unclearness.github.io/cross3dgs/"><img src="https://img.shields.io/badge/🌐%20Project-Page-4285F4?style=flat" alt="Project Page"></a>
   <a href="https://openaccess.thecvf.com/content/WACV2027W/EOF/html/Sato_Cross3DGS_Unified_Vulkan-Based_3D_Gaussian_Splatting_Training_from_Workstations_to_WACVW_2027_paper.html"><img src="https://img.shields.io/badge/Paper-CVF%20Open%20Access-0B5394?style=flat" alt="Paper (CVF Open Access)"></a>
+  <a href="https://openaccess.thecvf.com/content/WACV2027W/EOF/supplemental/Sato_Cross3DGS_Unified_Vulkan-Based_WACVW_2027_supplemental.zip"><img src="https://img.shields.io/badge/Supp-ZIP-6A737D?style=flat" alt="Supplementary material"></a>
   <a href="https://arxiv.org/abs/2611.22240"><img src="https://img.shields.io/badge/arXiv-2611.22240-B31B1B?style=flat" alt="arXiv"></a>
   <a href="https://github.com/unclearness/cross3dgs"><img src="https://img.shields.io/github/stars/unclearness/cross3dgs?style=social" alt="GitHub Stars"></a>
 </p>
@@ -49,13 +50,11 @@ is dual-licensed under the GNU AGPL v3.0 or later and a commercial license
 ## BibTeX
 
 ```bibtex
-@InProceedings{Sato_2027_WACV,
+@InProceedings{Sato_2027_WACV_Cross3DGS,
     author    = {Sato, Hiroyuki and Takimoto, Yusuke},
     title     = {Cross3DGS: Unified Vulkan-Based 3D Gaussian Splatting Training from Workstations to Mobile Devices},
     booktitle = {Proceedings of the IEEE/CVF Winter Conference on Applications of Computer Vision (WACV) Workshops},
-    month     = {January},
-    year      = {2027},
-    pages     = {875-885}
+    year      = {2027}
 }
 ```
 
