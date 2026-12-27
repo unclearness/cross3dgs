@@ -42,7 +42,7 @@ object ProjectEvidence {
 
     fun pipelineConfig(
         frameTargetCount: Int = 60,
-        optimizationConfig: OptimizationConfig = OptimizationConfig(),
+        optimizationConfig: OptimizationConfig = OptimizationConfig.instant(),
         preset: OptimizationPreset,
         tileBinCapacity: Int,
         sfmLivePreview: Boolean = true,
@@ -76,7 +76,8 @@ object ProjectEvidence {
         // CPUs the SfM workers may run on ("all" or e.g. "4-7"); timing only.
         "sfm_cpus" to sfmCpus,
         "optimizer_initialization" to "colmap_sparse_points",
-        "optimizer_training_view_seed" to "42",
+        "optimizer_trainer" to optimizationConfig.trainer,
+        "optimizer_training_view_seed" to (if (optimizationConfig.isInstant) "0" else "42"),
         // LoadColmapScene's default split, shared with the desktop/benchmark
         // path: images.bin sorted by name, zero-based index % 8 == 0 is held
         // out of training and used for the held-out evaluation in bench.json.
@@ -90,6 +91,16 @@ object ProjectEvidence {
             optimizationConfig.gaussianCapacity.toString(),
         "optimizer_sh_degree" to optimizationConfig.shDegree.toString(),
         "optimizer_density_strategy" to optimizationConfig.densityStrategy,
+    ) + if (optimizationConfig.isInstant) mapOf(
+        "optimizer_preset" to "instantgs",
+        "optimizer_precision" to "packed",
+        "optimizer_pair_capacity" to OptimizationConfig.INSTANT_PAIR_CAPACITY.toString(),
+        "optimizer_strict_raster" to "true",
+        "optimizer_ssim_weight" to "0.65",
+        "optimizer_compact_box_mult" to "0.25",
+    ) else mapOf(
+        "optimizer_tile_bin_capacity" to tileBinCapacity.toString(),
+        "optimizer_speed_mode" to optimizationConfig.speedMode,
         "optimizer_precision" to "fp32",
         // The quality recipe and the pair budget are what separate this path
         // from the benchmark presets, so a run records both rather than
@@ -99,7 +110,6 @@ object ProjectEvidence {
         "optimizer_mcmc_clone_offset" to preset.mcmcCloneOffset.toString(),
         "optimizer_mcmc_gradient_sampling" to
             preset.mcmcGradientSampling.toString(),
-        "optimizer_tile_bin_capacity" to tileBinCapacity.toString(),
     )
 
     fun inventory(workspace: ProjectWorkspace): Map<String, String> {

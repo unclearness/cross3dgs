@@ -1,0 +1,48 @@
+#version 450
+// Clamps the pair count to the buffer capacity, publishes the pair-count
+// dependent dispatch sizes and resets backward work counters.
+#include "common.glsl"
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer State { uint v[]; } state;
+layout(std430, binding = 1) writeonly buffer Indirect { uint v[]; } indirect;
+layout(push_constant) uniform Params {
+    uint pair_cap;
+    uint tiles;
+    uint large_cap;
+} pc;
+
+void main() {
+    uint emitted = state.v[ST_PAIRS];
+    uint count = min(emitted, pc.pair_cap);
+    if (emitted > pc.pair_cap) {
+        state.v[ST_FLAGS] |= FLAG_PAIR_OVERFLOW;
+    }
+    state.v[ST_PEAK_PAIRS] = max(state.v[ST_PEAK_PAIRS], emitted);
+    state.v[ST_SORT_COUNT] = count;
+    indirect.v[4u * IND_SORT + 0u] = (count + 2047u) / 2048u;
+    indirect.v[4u * IND_SORT + 1u] = 1u;
+    indirect.v[4u * IND_SORT + 2u] = 1u;
+    uvec2 ranges = dispatchGrid((count + 255u) / 256u);
+    indirect.v[4u * IND_PAIRS + 0u] = ranges.x;
+    indirect.v[4u * IND_PAIRS + 1u] = ranges.y;
+    indirect.v[4u * IND_PAIRS + 2u] = 1u;
+    // One workgroup per splat queued for the parallel pair writer.
+    uint queued = state.v[ST_LARGE];
+    state.v[ST_PEAK_LARGE] = max(state.v[ST_PEAK_LARGE], queued);
+    indirect.v[4u * IND_LARGE + 0u] = min(queued, pc.large_cap);
+    indirect.v[4u * IND_LARGE + 1u] = 1u;
+    indirect.v[4u * IND_LARGE + 2u] = 1u;
+#ifdef MATRIX_BACKWARD
+    // Forward will enqueue the live buckets. Loss publishes the count.
+    indirect.v[QUEUE_FULL] = 0u;
+    for (uint k = 0u; k < TAIL_QUEUES; ++k) {
+        indirect.v[QUEUE_COUNTS + k] = 0u;
+    }
+#else
+    // One backward workgroup per bucket-directory slot.
+    uvec2 buckets = dispatchGrid((count >> BUCKET_SHIFT) + pc.tiles + 1u);
+    indirect.v[4u * IND_BUCKETS] = buckets.x;
+    indirect.v[4u * IND_BUCKETS + 1u] = buckets.y;
+#endif
+    indirect.v[4u * IND_BUCKETS + 2u] = 1u;
+}

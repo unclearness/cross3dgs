@@ -1,18 +1,88 @@
-# Speedups since the camera-ready version
+# Training time compared with the paper
 
-`main` trains faster than the version used for the paper and reaches the same
-quality. The paper's numbers come from the camera-ready code, which is kept
-unchanged on the
-[`camera-ready`](https://github.com/unclearness/cross3dgs/tree/camera-ready)
-branch (commit
-[`d69f79e`](https://github.com/unclearness/cross3dgs/commit/d69f79e)). Use that
-branch to reproduce the paper.
+All training speedups and time savings use the
+[`camera-ready` branch](https://github.com/unclearness/cross3dgs/tree/camera-ready) as the baseline on the same
+hardware and scenes. A speedup of 2× means half the training time,
+or 50% less time.
 
-On bicycle at the paper's standard-quality setting, the default mode
-(`fast`) is **26–62% faster** than camera-ready on the paper's eight device
-configurations. PSNR is never more than 0.01 dB below the paper's value.
+- **Speedup** = camera-ready seconds / measured seconds.
+- **Time saved** = (1 − measured seconds / camera-ready seconds) × 100%.
+
+The [paper](https://openaccess.thecvf.com/content/WACV2027W/EOF/html/Sato_Cross3DGS_Unified_Vulkan-Based_3D_Gaussian_Splatting_Training_from_Workstations_to_WACVW_2027_paper.html) reports three-run medians.
+The newer runs use the standard Cross3DGS `fast` preset (30,000 updates,
+MCMC, up to one million Gaussians) or the strict [InstantGS preset](instantgs.md)
+(999 updates, 3,596 sampled views). The two trainers use different training
+schedules. Each ratio measures the speedup for the entire optimization loop.
+
+## Seven-scene desktop comparison
+
+Mean time per scene on the **NVIDIA RTX PRO 6000 Blackwell Max-Q** fell
+from **153.0 s** in the paper to **99.346 s** with `fast` and **0.890 s**
+with InstantGS.
+
+| Scene | Camera-ready (s) | `fast` (s) | Speedup | Time saved | InstantGS (s) | Speedup | Time saved |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| bicycle | 115.1 | 89.879 | 1.28× | 21.91% | 0.880 | 130.85× | 99.24% |
+| garden | 110.0 | 78.837 | 1.40× | 28.33% | 1.084 | 101.44× | 99.01% |
+| stump | 110.0 | 84.829 | 1.30× | 22.88% | 0.869 | 126.60× | 99.21% |
+| room | 169.6 | 91.119 | 1.86× | 46.27% | 0.681 | 248.98× | 99.60% |
+| counter | 211.2 | 119.948 | 1.76× | 43.21% | 0.925 | 228.32× | 99.56% |
+| kitchen | 183.3 | 114.422 | 1.60× | 37.58% | 1.005 | 182.42× | 99.45% |
+| bonsai | 171.8 | 116.390 | 1.48× | 32.25% | 0.787 | 218.29× | 99.54% |
+| **Mean** | 153.0 | 99.346 | 1.54× | 35.07% | 0.890 | 171.88× | 99.42% |
+
+The baseline uses the seven Mip-NeRF 360 rows of the paper's 11-scene
+comparison (Table 5). We average the printed scene medians with equal
+weight and divide the mean times to get the overall speedup. The
+three outdoor scenes use `images_4` and the four indoor scenes use
+`images_2`. We ran each scene once with seed 42 for Cross3DGS and
+seed 0 for InstantGS.
+
+| Trainer | Mean PSNR (dB) ↑ | SSIM ↑ | LPIPS ↓ |
+|---|---:|---:|---:|
+| Camera-ready | 29.24 | 0.8753 | 0.1379 |
+| Cross3DGS `fast` | 29.34 | 0.8698 | 0.1421 |
+| InstantGS | 28.63 | 0.8715 | 0.1410 |
+
+Each scene contributes the mean of its held-out views. The camera-ready
+quality values above are averages of rounded values in the paper. See the
+[commands for comparing presets](instantgs.md#compare-training-presets).
+
+## Bicycle on eight devices
+
+The following times are for **one scene**, with 25 held-out views.
+Each row compares both trainers with the paper on that device.
+
+| Device | Camera-ready (s) | `fast` (s) | Speedup | Time saved | InstantGS (s) | Speedup | Time saved |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| NVIDIA RTX PRO 6000 | 115.1 | 89.879 | 1.28× | 21.91% | 0.880 | 130.85× | 99.24% |
+| AMD RX 9070 XT | 229 | 157.460 | 1.45× | 31.24% | 2.709 | 84.54× | 98.82% |
+| Intel Iris Xe | 5,974 | 2,817.370 | 2.12× | 52.84% | 75.610 | 79.01× | 98.73% |
+| Intel UHD 730 | 12,401 | 7,303.190 | 1.70× | 41.11% | 246.502 | 50.31× | 98.01% |
+| Apple M5 Pro | 526 | 315.992 | 1.66× | 39.93% | 5.749 | 91.50× | 98.91% |
+| iPhone 12 Pro (A14) | 11,622 | 6,269.490 | 1.85× | 46.05% | 110.552 | 105.13× | 99.05% |
+| Qualcomm Adreno 740 | 10,207 | 4,784.690 | 2.13× | 53.12% | 138.817 | 73.53× | 98.64% |
+| Arm Mali-G1 Ultra | 8,503 | 3,259.410 | 2.61× | 61.67% | 111.391 | 76.33× | 98.69% |
+
+The camera-ready times come from the paper's cross-device comparison,
+using the more precise 115.1 s value from Table 5 for the RTX PRO 6000.
+Speedups and savings use unrounded measurements for the current runs.
+The training interval covers the optimizer loop through the final GPU
+wait. It excludes data loading, setup, SfM, evaluation and export. The
+paper's timing scopes vary slightly by device, so the ratios are approximate.
+
+The RX 9070 XT InstantGS time averages two warm runs. The Iris Xe time
+averages two runs. The other InstantGS results use single runs. UHD 730
+and Mali timings include profiling. The RTX PRO 6000 `fast` result comes
+from the seven-scene run above. The other `fast` results use saved
+optimization-loop timings from the earlier speed-mode benchmark.
 
 ## Speed modes
+
+These modes apply to the standard Cross3DGS trainer. Select
+[InstantGS](instantgs.md) separately with `--trainer instantgs` on the CLI.
+The capture apps start new runs with InstantGS. Switch to Cross3DGS to
+use these speed modes.
 
 Every platform takes one of three speed modes. Each mode is a fixed set of
 options and adds to the mode before it
@@ -22,7 +92,7 @@ options and adds to the mode before it
 |---|---|---|
 | `quality` | Exact tile culling; chunked pixel-stream backward where the device's schedule allows it | None: the same render and gradients, up to summation order |
 | `normal` | BF16 Adam moments with stochastic rounding; sparse Adam for the SH coefficients of splats that were not rendered | No measured quality change |
-| `fast` (default) | SSIM computed on 16×16 tiles instead of the whole image; each update samples one pixel of every 2×2 block | SSIM about 0.01 lower and LPIPS about 0.014 higher; PSNR unchanged |
+| `fast` (default) | SSIM computed on 16×16 tiles instead of the whole image; each update samples one pixel of every 2×2 block | On bicycle, SSIM falls by about 0.01 and LPIPS rises by about 0.014 at similar PSNR |
 
 How to choose a mode:
 
@@ -35,36 +105,33 @@ How to choose a mode:
 | Capture-to-view app, Android | 3DGS settings dialog, or intent extra `--es speed_mode <mode>` |
 | Capture-to-view app, iOS | 3DGS settings dialog, or launch argument `-speed_mode <mode>` |
 
-Each run's `bench.json` records `speed_mode` and the options it turned on.
+Each standard run's `bench.json` records `speed_mode` and the options it turned on.
 
-## Results
+## Original speed-mode benchmark
 
-Setup:
+This earlier benchmark compares the three standard Cross3DGS modes on
+bicycle. The percentages show time saved relative to camera-ready.
+The RTX PRO 6000 `fast` run here took 85.33 s. The seven-scene comparison
+above uses a separate run that took 89.879 s on bicycle.
 
-- Scene: bicycle at the paper's standard quality (30k updates, SH degree 3,
-  MCMC up to 1M Gaussians, `configs/standard_quality.json`).
-- Runs: one run per mode on each device, seed 20260815. The device rested
-  before each run: a GPU temperature limit on NVIDIA, a battery temperature
-  limit on Android, 10 minutes idle elsewhere.
-- Baseline: the paper's camera-ready values, which are three-run medians.
-  Camera-ready was not run again.
-- Timing: total training seconds. The paper's timing scopes differ a little
-  between devices (Figure 3), so differences of a few percent are not
-  meaningful.
-- PSNR: mean over the 25 held-out views from `scripts/common_evaluator.py`.
+- One run per mode and device used the first random seed in the
+  [published desktop example](https://github.com/unclearness/cross3dgs/blob/d69f79e1431d39d7ba71e22c29065dca67a4b4ce/README.md#L172-L179).
+  Devices cooled before each run.
+- The standard-quality preset uses 30,000 updates, SH degree 3 and MCMC
+  with a one-million-Gaussian cap. Timing uses the original trainer's
+  total training seconds. The table rounds times to whole seconds.
+- PSNR is the mean across the 25 held-out views.
 
-Training time relative to camera-ready:
-
-| Device | Camera-ready (s) | `quality` | `normal` | `fast` (default) |
+| Device | Camera-ready (s) | Time saved, `quality` | Time saved, `normal` | Time saved, `fast` |
 |---|---:|---:|---:|---:|
-| NVIDIA RTX PRO 6000 (Windows) | 115 | −10% | −21% | **−26%** |
-| AMD RX 9070 XT (Linux) | 229 | −11% | −23% | **−31%** |
-| Intel Iris Xe (Windows) | 5974 | −41% | −32% | **−53%** |
-| Intel UHD 730 (Linux) | 12401 | −12% | −13% | **−41%** |
-| Apple M5 Pro (macOS) | 526 | −4% | −15% | **−40%** |
-| Apple A14 (iPhone 12 Pro) | 11622 | −2% | −8% | **−46%** |
-| Qualcomm Adreno 740 (Android) | 10207 | −15% | −19% | **−53%** |
-| Arm Mali-G1 Ultra (Android) | 8503 | −39% | −42% | **−62%** |
+| NVIDIA RTX PRO 6000 (Windows) | 115 | 10% | 21% | **26%** |
+| AMD RX 9070 XT (Linux) | 229 | 11% | 23% | **31%** |
+| Intel Iris Xe (Windows) | 5974 | 41% | 32% | **53%** |
+| Intel UHD 730 (Linux) | 12401 | 12% | 13% | **41%** |
+| Apple M5 Pro (macOS) | 526 | 4% | 15% | **40%** |
+| Apple A14 (iPhone 12 Pro) | 11622 | 2% | 8% | **46%** |
+| Qualcomm Adreno 740 (Android) | 10207 | 15% | 19% | **53%** |
+| Arm Mali-G1 Ultra (Android) | 8503 | 39% | 42% | **62%** |
 
 Quality (PSNR / SSIM / LPIPS-AlexNet):
 
@@ -76,7 +143,7 @@ Quality (PSNR / SSIM / LPIPS-AlexNet):
 | UHD 730 | 25.30 / 0.767 / 0.196 | 25.30 / 0.768 / 0.195 | 25.34 / 0.768 / 0.195 | 25.33 / 0.757 / 0.209 |
 | M5 Pro | 25.29 / 0.767 / 0.196 | 25.32 / 0.768 / 0.194 | 25.30 / 0.768 / 0.195 | 25.36 / 0.757 / 0.209 |
 | A14 | 25.28 / 0.767 / 0.196 | 25.31 / 0.768 / 0.195 | 25.31 / 0.768 / 0.195 | 25.33 / 0.757 / 0.210 |
-| Adreno 740 | 25.29 / 0.767 / 0.196 | 25.32 / 0.767 / 0.195 | 25.31 / 0.768 / 0.195 | 25.33 / 0.757 / 0.209 |
+| Adreno 740 | 25.28 / 0.767 / 0.196 | 25.32 / 0.767 / 0.195 | 25.31 / 0.768 / 0.195 | 25.33 / 0.757 / 0.209 |
 | Mali-G1 Ultra | 25.30 / 0.767 / 0.195 | 25.33 / 0.768 / 0.195 | 25.31 / 0.768 / 0.194 | 25.34 / 0.757 / 0.210 |
 
 `quality` and `normal` keep LPIPS within 0.003 of camera-ready
@@ -91,12 +158,12 @@ selects:
 - **Mali-G1 Ultra, Iris Xe, UHD 730:** these GPUs have no float atomic add
   and select the pixel-stream backward with u32 CAS, which `quality` replaces
   with the chunked backward. It does most of the work on Mali and Iris Xe
-  (−39% and −41%) and less on UHD 730 (−12%).
+  (39% and 41% time saved) and less on UHD 730 (12%).
 - **Adreno 740, RX 9070 XT:** these keep their per-splat backward and gain
-  from tile culling (−11% to −15%).
-- **RTX PRO 6000:** keeps its tiled backward with native atomics (−10%).
+  from tile culling (11% to 15% time saved).
+- **RTX PRO 6000:** keeps its tiled backward with native atomics (10% time saved).
 - **Apple GPUs:** these use the pixel-stream backward with native atomics,
-  which is not chunked, and gain little from `quality` (−2% to −4%).
+  which is not chunked, and gain little from `quality` (2% to 4% time saved).
 - **All devices:** `fast` adds the largest step, except on the two discrete
   desktop GPUs (RTX PRO 6000, RX 9070 XT), where `normal` adds more. On
   mobile GPUs most of the `fast` step comes from pixel striding.
@@ -107,7 +174,7 @@ a thermally limited laptop.
 
 ## What changed, by mode
 
-All changes keep the schedule-selection method of the paper. New backward
+The three standard modes use the paper's schedule-selection method. New backward
 variants enter the schedule catalog as candidates with feasibility rules and
 device evidence, so the policy picks them per device. Catalog changes bump
 `catalog_version` and `catalog_sha256`.
@@ -202,6 +269,20 @@ for Cross3DGS in GLSL (see [Sources and licenses](#sources-and-licenses)).
 - No data or assets were added. perf-gs's optional blue-noise masks, which
   are under a separate non-commercial license, are not used.
 
-[`perf_survey_experiment_log.md`](perf_survey_experiment_log.md) has the
-per-option measurements, the options that were tried and not adopted, and the
-scripts that produced them.
+## Comparing individual options
+
+[`run_sweep.py`](../scripts/perf_survey/run_sweep.py) runs desktop variants.
+[`android_ab.py`](../scripts/perf_survey/android_ab.py) starts each Android
+variant from the same checkpoint. The flags add to the selected Cross3DGS
+mode, so record the mode as well as the flags. A sweep called `base` still
+uses that mode. Use the camera-ready branch for the original baseline.
+
+| Option | Training CLI | Android `perf_flags` |
+| --- | --- | --- |
+| Exact tile culling | `--exact-tile-cull` | 1 |
+| Tile SSIM | `--tile-ssim` | 2 |
+| Stochastic rounding | `--adam-moments bf16sr` | 4 with `adam_moments=bf16` |
+| Sparse Adam, mode 3 | `--sparse-adam-mode 3` | 8 |
+| Strided pixel sampling | `--pixel-stride 2` | 16 |
+| Fenced per-pass timing | — | 32 |
+| Chunked raster backward | `--chunked-raster-backward` with 4, 8, 16 or 32 | 64 for 16, 128 for 8 or 192 for 4 |

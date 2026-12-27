@@ -284,22 +284,27 @@ GaussianStateCpu RotateGaussianState(const GaussianStateCpu& state,
     return rotated;
 }
 
-void SaveGaussianPly(const std::filesystem::path& path,
-                     const GaussianStateCpu& state) {
-    const size_t count = state.size();
-    if (state.scales_opacity.size() != count ||
+namespace {
+
+void CheckStateSize(const GaussianStateCpu& state, size_t count) {
+    if (state.size() != count || state.scales_opacity.size() != count ||
         state.rotations.size() != count || state.sh_dc.size() != count ||
         state.sh_rest.size() != count * 12) {
         throw std::invalid_argument("Gaussian state arrays have different sizes");
     }
+}
+
+std::ofstream OpenModelFile(const std::filesystem::path& path) {
     if (!path.parent_path().empty()) {
         std::filesystem::create_directories(path.parent_path());
     }
     std::ofstream output(path, std::ios::binary);
-    if (!output) {
-        throw std::runtime_error("failed to create Gaussian PLY: " +
-                                 path.string());
-    }
+    if (!output) throw std::runtime_error("failed to create model file: " + path.string());
+    output.exceptions(std::ios::badbit | std::ios::failbit);
+    return output;
+}
+
+void WritePlyHeader(std::ostream& output, size_t count) {
     output << "ply\n"
            << "format binary_little_endian 1.0\n"
            << "element vertex " << count << "\n"
@@ -321,61 +326,100 @@ void SaveGaussianPly(const std::filesystem::path& path,
            << "property float rot_2\n"
            << "property float rot_3\n"
            << "end_header\n";
+}
+
+void WritePlyRows(std::ostream& output, const GaussianStateCpu& state) {
     constexpr float kMinimum = 1.0e-6f;
     constexpr float kMaximumOpacity = 1.0f - kMinimum;
-    const auto write_float = [&](float value) {
-        output.write(reinterpret_cast<const char*>(&value), sizeof(value));
-    };
-    for (size_t index = 0; index < count; index++) {
-        for (int component = 0; component < 3; component++) {
-            write_float(state.means[index][component]);
-        }
-        for (int component = 0; component < 3; component++) {
-            write_float(state.sh_dc[index][component]);
-        }
-        for (int channel = 0; channel < 3; channel++) {
-            for (int coefficient = 0; coefficient < kShRestCoefficients;
-                 coefficient++) {
-                write_float(ShRestScalar(state, index, coefficient, channel));
+    for (size_t i = 0; i < state.size(); ++i) {
+        std::array<float, 59> row;
+        for (int c = 0; c < 3; ++c) {
+            row[c] = state.means[i][c];
+            row[3 + c] = state.sh_dc[i][c];
+            for (int k = 0; k < kShRestCoefficients; ++k) {
+                row[6 + c * kShRestCoefficients + k] = ShRestScalar(state, i, k, c);
             }
+            row[52 + c] = std::log(std::max(state.scales_opacity[i][c], kMinimum));
         }
-        const float opacity = std::clamp(
-                state.scales_opacity[index].w, kMinimum, kMaximumOpacity);
-        write_float(std::log(opacity / (1.0f - opacity)));
-        for (int component = 0; component < 3; component++) {
-            write_float(std::log(std::max(
-                    state.scales_opacity[index][component], kMinimum)));
-        }
-        for (int component = 0; component < 4; component++) {
-            write_float(state.rotations[index][component]);
-        }
+        const float opacity = std::clamp(state.scales_opacity[i].w, kMinimum,
+                                         kMaximumOpacity);
+        row[51] = std::log(opacity / (1.0f - opacity));
+        for (int c = 0; c < 4; ++c) row[55 + c] = state.rotations[i][c];
+        output.write(reinterpret_cast<const char*>(row.data()), sizeof(float) * row.size());
     }
-    if (!output) {
-        throw std::runtime_error("failed to write Gaussian PLY: " +
-                                 path.string());
-    }
+}
+
+constexpr std::array<char, 8> kCheckpointMagic{'D','3','G','S','C','H','K','1'};
+constexpr size_t kCheckpointHeader = kCheckpointMagic.size() + sizeof(uint64_t);
+
+void WriteCheckpointHeader(std::ostream& output, uint64_t count) {
+    output.write(kCheckpointMagic.data(), kCheckpointMagic.size());
+    output.write(reinterpret_cast<const char*>(&count), sizeof(count));
+}
+
+// D3GSCHK1 is column-major: four single-vec4 attributes followed by
+// twelve vec4s of SH coefficients per Gaussian.
+void WriteCheckpointRows(std::ostream& output, const GaussianStateCpu& state,
+                         size_t first, size_t count) {
+    const auto write = [&](size_t offset, const std::vector<glm::vec4>& values) {
+        output.seekp(static_cast<std::streamoff>(kCheckpointHeader +
+                                                offset * sizeof(glm::vec4)));
+        output.write(reinterpret_cast<const char*>(values.data()),
+                     static_cast<std::streamsize>(values.size() * sizeof(glm::vec4)));
+    };
+    write(first, state.means);
+    write(count + first, state.scales_opacity);
+    write(2 * count + first, state.rotations);
+    write(3 * count + first, state.sh_dc);
+    write(4 * count + 12 * first, state.sh_rest);
+}
+
+}  // namespace
+
+void SaveGaussianPly(const std::filesystem::path& path,
+                     const GaussianStateCpu& state) {
+    CheckStateSize(state, state.size());
+    auto output = OpenModelFile(path);
+    WritePlyHeader(output, state.size());
+    WritePlyRows(output, state);
+    output.close();
 }
 
 void SaveGaussianCheckpoint(const std::filesystem::path& path,
                             const GaussianStateCpu& state) {
-    const size_t count=state.size();
-    if (state.scales_opacity.size()!=count||state.rotations.size()!=count||
-        state.sh_dc.size()!=count||state.sh_rest.size()!=count*12)
-        throw std::invalid_argument("Gaussian checkpoint state shape mismatch");
-    if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path());
-    std::ofstream output(path,std::ios::binary);
-    if(!output) throw std::runtime_error("failed to create Gaussian checkpoint: "+path.string());
-    const std::array<char,8> magic{'D','3','G','S','C','H','K','1'};
-    const uint64_t stored_count=static_cast<uint64_t>(count);
-    output.write(magic.data(),magic.size());
-    output.write(reinterpret_cast<const char*>(&stored_count),sizeof(stored_count));
-    const auto write=[&](const std::vector<glm::vec4>& values){
-        output.write(reinterpret_cast<const char*>(values.data()),
-                     static_cast<std::streamsize>(values.size()*sizeof(glm::vec4)));
-    };
-    write(state.means);write(state.scales_opacity);write(state.rotations);
-    write(state.sh_dc);write(state.sh_rest);
-    if(!output) throw std::runtime_error("failed to write Gaussian checkpoint: "+path.string());
+    CheckStateSize(state, state.size());
+    auto output = OpenModelFile(path);
+    WriteCheckpointHeader(output, state.size());
+    WriteCheckpointRows(output, state, 0, state.size());
+    output.close();
+}
+
+void SaveGaussianModelChunks(const std::filesystem::path& ply,
+                             const std::filesystem::path& checkpoint,
+                             size_t count, const GaussianChunkReader& read) {
+    if (ply.empty() && checkpoint.empty()) return;
+    if (count == 0 || !read || ply == checkpoint) {
+        throw std::invalid_argument("expected a non-empty model and distinct output paths");
+    }
+    std::ofstream vertices, columns;
+    if (!ply.empty()) {
+        vertices = OpenModelFile(ply);
+        WritePlyHeader(vertices, count);
+    }
+    if (!checkpoint.empty()) {
+        columns = OpenModelFile(checkpoint);
+        WriteCheckpointHeader(columns, count);
+    }
+    constexpr size_t kBatch = 16384;
+    for (size_t first = 0; first < count; first += kBatch) {
+        const size_t size = std::min(kBatch, count - first);
+        const auto state = read(first, size);
+        CheckStateSize(state, size);
+        if (vertices.is_open()) WritePlyRows(vertices, state);
+        if (columns.is_open()) WriteCheckpointRows(columns, state, first, count);
+    }
+    if (vertices.is_open()) vertices.close();
+    if (columns.is_open()) columns.close();
 }
 
 GaussianStateCpu LoadGaussianCheckpoint(const std::filesystem::path& path) {
@@ -384,8 +428,7 @@ GaussianStateCpu LoadGaussianCheckpoint(const std::filesystem::path& path) {
     std::array<char,8> magic{};uint64_t count=0;
     input.read(magic.data(),magic.size());
     input.read(reinterpret_cast<char*>(&count),sizeof(count));
-    const std::array<char,8> expected{'D','3','G','S','C','H','K','1'};
-    if(magic!=expected||count==0||count>100000000)
+    if (magic != kCheckpointMagic || count == 0 || count > 100000000)
         throw std::runtime_error("invalid Gaussian checkpoint header: "+path.string());
     GaussianStateCpu state;
     const auto read=[&](std::vector<glm::vec4>& values,size_t size){

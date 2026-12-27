@@ -1,0 +1,235 @@
+#version 450
+// Two independent buckets per 32-lane subgroup. Each half owns a 16x8
+// tile (or an 8x8 half), one column segment per lane. Paired rows use FP16.
+// Matrix products reduce the columns in groups of four with FP32 accumulators.
+// Based on the bucket reductions in InstantGS rasterizer/backward.cu.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_atomic_float : require
+#include "matrix.glsl"
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer Vals { uint v[]; } vals;
+layout(std430, binding = 1) readonly buffer Splats { uvec4 q[]; } splats;
+layout(std430, binding = 2) readonly buffer PixState { uvec2 q[]; } pix_state;
+// Halves that loss.comp already multiplied by the gain below.
+layout(std430, binding = 3) readonly buffer DImage { uvec2 q[]; } dimage;
+layout(std430, binding = 4) buffer Grads { float v[]; } grads;
+layout(std430, binding = 5) readonly buffer Image { uvec2 q[]; } image;
+layout(std430, binding = 6) readonly buffer BucketState { uvec2 q[]; } bucket_state;
+layout(std430, binding = 7) readonly buffer BucketDir { uvec4 q[]; } bucket_dir;
+layout(std430, binding = 8) readonly buffer Indirect { uint v[]; } indirect;
+#ifdef SPLIT_TILE
+layout(std430, binding = 9) readonly buffer Right { uint v[]; } right_ids;
+const int kRows = TILE_H / 2;
+const uint kWidth = TILE_W / 2u;
+const uint kSides = 2u;
+#else
+const int kRows = TILE_H;
+const uint kWidth = TILE_W;
+const uint kSides = 1u;
+#endif
+const int kPairs = kRows / 2;
+const float kCentre = 0.5 * float(kRows - 1);
+#include "frame.glsl"
+
+// Cache the mean, conic, log opacity, RGB and destination in 32 bytes.
+shared vec4 s_geom[2 * MATRIX_BUCKET];
+shared uvec4 s_data[2 * MATRIX_BUCKET];
+
+void body(const bool stats, const bool freq) {
+    uint lane = gl_SubgroupInvocationID;
+    uint col = lane & 15u;
+    uint base = (lane >> 4u) * MATRIX_BUCKET;
+    uint slot = linearGroup() * 2u + (lane >> 4u);
+    uint size = indirect.v[4u * IND_BUCKETS + 3u];
+    // An odd last pair still needs every lane for the matrix products.
+    bool enabled = slot < size;
+    slot = min(slot, size - 1u);
+    uint full = indirect.v[QUEUE_FULL];
+    if (slot >= full) {
+        uint tiles = kSides * pc.tiles_x * pc.tiles_y * pc.views;
+        uint prior = full, queue = 0u;
+        for (uint i = 0u; i < TAIL_QUEUES - 1u; ++i) {
+            uint limit = indirect.v[QUEUE_ENDS + i];
+            if (slot >= limit) {
+                prior = limit;
+                queue = i + 1u;
+            }
+        }
+        slot = uint(bucket_dir.q.length()) - 1u - queue * tiles - (slot - prior);
+    }
+    uvec4 entry = bucket_dir.q[slot];
+    uint start = entry.x;
+    uint first = entry.y;
+    uint view = entry.z >> 28u;
+    // The same sixteen lanes cover either sixteen full columns or
+    // two four-row strips of eight columns. Moments use each strip's
+    // own centre before they are added in splat coordinates.
+    uint local_col = col % kWidth;
+    uint local_row = (col / kWidth) * uint(kRows);
+    uint column = (entry.z & 16383u) * kWidth + local_col;
+    uint row0 = ((entry.z >> 14u) & 16383u) * TILE_H + local_row;
+    uint checkpoint = entry.w >> 8u;
+    bool compact = (entry.w & PACKED_PIXEL_BIT) != 0u;
+    uint count = entry.w & (PACKED_PIXEL_BIT - 1u);
+    uint longest = max(count, subgroupShuffleXor(count, 16u));
+
+    // Issue the indirect loads ahead of the independent image reads.
+    for (uint j = col; j < MATRIX_BUCKET; j += 16u) {
+        // Only nonempty buckets are queued. Repeat the last record in
+        // padding lanes. Each pixel's local end masks those iterations.
+        uint at = start + min(j, count - 1u);
+#ifdef SPLIT_TILE
+        uint id = (entry.z & 1u) == 0u ? vals.v[at] : right_ids.v[at];
+#else
+        uint id = vals.v[at];
+#endif
+        uvec4 b = splats.q[2u * id + 1u];
+        uint ob = packHalf2x16(vec2(uintBitsToFloat(b.y), unpackHalf2x16(b.w).x));
+        vec4 geom = uintBitsToFloat(splats.q[2u * id]);
+#ifndef SPLIT_TILE
+        // All sixteen columns share the same row origin. In a split
+        // tile the two strips need different offsets, computed below.
+        geom.y = float(row0) + (freq ? 0.0 : kCentre) - geom.y;
+#endif
+        s_geom[base + j] = geom;
+        s_data[base + j] = uvec4(b.x, ob, b.z, id);
+    }
+
+    float T[kRows];
+    float rec[kRows];
+    uint end[kRows];
+    vec3 dlp[kRows];
+    for (int p = 0; p < kRows; p++) {
+        uint row = row0 + uint(p);
+        T[p] = 0.0;
+        rec[p] = 0.0;
+        end[p] = 0u;
+        dlp[p] = vec3(0.0);
+        if (column >= pc.width || row >= pc.height) continue;
+
+        uint i = (view * pc.height + row) * pc.width + column;
+        uvec2 state = pix_state.q[i];
+        uvec2 dw = dimage.q[i];
+        uint last = compact ? dw.y >> 16u : state.y;
+        if (last <= first) continue;
+        dlp[p] = vec3(unpackHalf2x16(dw.x), unpackHalf2x16(dw.y).x);
+        if (last > first + MATRIX_BUCKET) {
+            uint o = (checkpoint * TILE_H + local_row + uint(p)) * kWidth + local_col;
+            uvec2 ck = bucket_state.q[o];
+            uvec2 im = compact ? state : image.q[i];
+            vec2 tr = unpackHalf2x16(ck.x);
+            vec2 gb = unpackHalf2x16(ck.y);
+            vec3 final_color = vec3(unpackHalf2x16(im.x), unpackHalf2x16(im.y).x);
+            T[p] = tr.x;
+            rec[p] = dot(final_color - vec3(tr.y, gb), dlp[p]) / tr.x;
+            end[p] = MATRIX_BUCKET;
+        } else {
+            T[p] = compact ? unpackHalf2x16(state.y).y * (1.0 / 128.0)
+                           : uintBitsToFloat(state.x);
+            end[p] = last - first;
+        }
+    }
+    subgroupBarrier();
+
+    // The first product reduces four columns at a time. Its columns
+    // 0..3 form moments about lanes 0 and 1. Column 4 holds the second
+    // x moment about lane 0, and columns 6 and 7 collect R, G and alpha.
+    int n = int(lane / 4u);
+    int local_x = int(lane % 4u);
+    int dx_col = local_x - n / 2;
+    bool even = (n & 1) == 0;
+    f16vec2 rgb_weight = f16vec2(float(n == 6));
+    f16vec2 moment = f16vec2(float(n == 6 ? 0 : (even || n == 7 ? 1 : dx_col)));
+    if (n == 4) moment = f16vec2(float(local_x * local_x));
+    f16vec2 even_weight = f16vec2(float(even));
+    f16vec2 odd_weight = f16vec2(float(!even));
+
+    // The final two shuffles route one component to each writer.
+    // 12 is a non-writing lane. Hit is consumed as a boolean.
+    const uint dest[16] = uint[16](0u, 4u, 9u, 5u, 2u, 11u, 12u, 8u,
+                                   1u, 12u, 10u, 6u, 3u, 12u, 12u, 7u);
+    uint component = dest[col];
+    // Component 8 uses the separate opacity plane when the statistics
+    // are absent. Each lane keeps its stride through the reverse walk.
+    bool compact_grad = !stats && compactGrads();
+    bool opacity = compact_grad && component == 8u;
+    uint shift = opacity ? 0u : 3u;
+    uint offset = opacity ? opacityBase(uint(grads.v.length()) / GRAD_STRIDE)
+                          : component;
+    bool writer = enabled && (component <= 8u || (stats && component <= 10u) ||
+                              (freq && component == 11u));
+    bool b0 = (lane & 1u) != 0u, b1 = (lane & 2u) != 0u;
+    bool b2 = (lane & 4u) != 0u, b3 = (lane & 8u) != 0u;
+    float scale = 1.0;
+    if (component == 0u || component == 9u) scale = kLn2 * float(pc.width);
+    if (component == 1u || component == 10u) scale = kLn2 * float(pc.height);
+    if (component == 2u || component == 4u) scale = -0.5;
+    if (component == 3u) scale = -1.0;
+
+    // Power-of-two scaling protects the small image gradients and keeps
+    // exit T representable even after a nearly opaque contributor.
+    float gain = exp2(float(max(0, findMSB(pc.width * pc.height) - 8)));
+    float factor = 1.0 / (128.0 * gain);
+    scale *= component == 11u ? 1.0 : factor;
+#include "paired_state.glsl"
+
+    for (int k = int(longest) - 1; k >= 0; k--) {
+        vec4 a = s_geom[base + k];
+        uvec4 data = s_data[base + k];
+        vec2 ob = unpackHalf2x16(data.y);
+        vec3 color = vec3(unpackHalf2x16(data.z), ob.y);
+        float qc = uintBitsToFloat(data.x);
+        float dx = float(column) - a.x;
+#ifdef SPLIT_TILE
+        float dy = float(row0) + (freq ? 0.0 : kCentre) - a.y;
+#else
+        float dy = a.y;
+#endif
+#include "paired_rows.glsl"
+
+        // Lane 0 needs all four first-product outputs for w, wx, wy,
+        // wxy. Fetch its wx^2 from lane 2. This leaves room to reduce
+        // both absolute gradients alongside wy^2 and B in one product.
+        vec4 p = multiply16(sr, sw, sg, sw1, rgb_weight, moment);
+        vec4 q = stats ? multiply16(sx, sw2, sy, sb, even_weight, odd_weight)
+                       : multiply8(sw2, sb, f16vec2(1.0));
+        float px2 = subgroupShuffleXor(p.x, 2u);
+        float x = dx * p.x + p.y;
+        float y = dy * p.x + p.z;
+        float mean_x = a.z * x + a.w * y;
+        float mean_y = a.w * x + qc * y;
+        float xx = dx * (x + p.y) + px2;
+        float xy = dy * x + dx * p.z + p.w;
+        float yy = dy * (y + p.z) + q.y;
+        float s0 = b0 ? (b1 ? p.x : yy) : (b1 ? q.x : mean_x);
+        float s1 = b1 ? (b0 ? p.z : q.z) : mean_y;
+        float s2 = b0 ? p.y : xx;
+        float s3 = b0 ? q.w : xy;
+        float k0 = (b2 ? s2 : s0) + subgroupShuffleXor(b2 ? s0 : s2, 4u);
+        float k1 = (b2 ? s3 : s1) + subgroupShuffleXor(b2 ? s1 : s3, 4u);
+        float total = (b3 ? k1 : k0) + subgroupShuffleXor(b3 ? k0 : k1, 8u);
+        if (freq) {
+            uint hits = subgroupBallot(hit).x >> (lane & 16u);
+            if (component == 11u) total = (hits & 0xffffu) != 0u ? 1.0 : 0.0;
+        }
+        float value = total * (component == 8u ? exp2(-ob.x) * factor : scale);
+        if (writer && value != 0.0) {
+            uint base_word = compact_grad ? data.w << shift
+                                         : data.w * GRAD_STRIDE;
+            atomicAdd(grads.v[base_word + offset], value);
+        }
+    }
+}
+
+void main() {
+    if ((pc.flags & FRAME_FREQ) != 0u) {
+        body(true, true);
+    } else if ((pc.flags & FRAME_STATS) != 0u) {
+        body(true, false);
+    } else {
+        body(false, false);
+    }
+}

@@ -24,6 +24,9 @@
 #include "cross3dgs/gpu/gpu_program.h"
 #include "cross3dgs/orbit_view.h"
 #include "cross3dgs/speed_mode.h"
+#ifdef CROSS_3DGS_WITH_INSTANTGS
+#include "cross3dgs/instant/run.h"
+#endif
 
 // android/app/src/main/cpp/device_caps.cpp (platform-neutral Vulkan probe;
 // the namespace name is historical).
@@ -56,6 +59,7 @@ struct ViewerState {
     uint32_t sh_degree = 0;
     uint32_t render_width = 0;
     uint32_t render_height = 0;
+    float instantgs_scale = 0.0f;
     std::unique_ptr<GaussianForwardProgram> renderer;
 };
 ViewerState g_viewer;
@@ -69,6 +73,15 @@ void NotifyLog(const std::string& line) {
         callback = g_callbacks.log;
     }
     if (callback) callback(line);
+}
+
+void NotifyLayout(const cross3dgs::TrainingPreviewLayout& layout) {
+    std::function<void(const cross3dgs::TrainingPreviewLayout&)> callback;
+    {
+        std::lock_guard<std::mutex> lock(g_callbacks_mutex);
+        callback = g_callbacks.training_preview_layout;
+    }
+    if (callback) callback(layout);
 }
 
 void NotifyProgress(int iteration, int total, float loss, double seconds) {
@@ -135,12 +148,13 @@ size_t CountNonFinite(const std::vector<glm::vec4>& values) {
 
 void PublishViewerState(GaussianStateCpu state,
                         const cross3dgs::OrbitReference& orbit,
-                        uint32_t sh_degree) {
+                        uint32_t sh_degree, float instantgs_scale = 0.0f) {
     std::lock_guard<std::mutex> lock(g_viewer_mutex);
     g_viewer.renderer.reset();
     g_viewer.gaussians = std::move(state);
     g_viewer.orbit = orbit;
     g_viewer.sh_degree = sh_degree;
+    g_viewer.instantgs_scale = instantgs_scale;
     g_viewer.render_width = 0;
     g_viewer.render_height = 0;
 }
@@ -152,6 +166,23 @@ struct RunResult {
 };
 
 RunResult RunTraining(const TrainingRequest& request) {
+#ifdef CROSS_3DGS_WITH_INSTANTGS
+    if (request.instantgs) {
+        auto options = cross3dgs::instant::MobileOptions(
+                request.scene_dir, request.image_dir, request.sparse_dir,
+                request.output_dir, request.iterations, request.gaussian_capacity,
+                request.pair_capacity, 0);
+        cross3dgs::instant::MobileCallbacks callbacks;
+        callbacks.every = request.progress_every;
+        callbacks.cancelled = [] { return g_cancel.load(); };
+        callbacks.progress = NotifyProgress;
+        callbacks.layout = NotifyLayout;
+        callbacks.show = Show;
+        NotifyLog("InstantGS: preparing the scene and Vulkan pipelines");
+        const auto result = cross3dgs::instant::RunMobile(options, callbacks);
+        return {0, cross3dgs::instant::CompletionMessage(result), options.ply.string()};
+    }
+#endif
     const auto run_start = Clock::now();
     const std::filesystem::path scene_dir = request.scene_dir;
     const std::filesystem::path output_dir = request.output_dir;
@@ -301,17 +332,8 @@ RunResult RunTraining(const TrainingRequest& request) {
         });
         setup_pipeline_upload_seconds = std::chrono::duration<double>(
                 Clock::now() - pipeline_setup_start).count();
-        {
-            std::function<void(const cross3dgs::TrainingPreviewLayout&)> callback;
-            {
-                std::lock_guard<std::mutex> lock(g_callbacks_mutex);
-                callback = g_callbacks.training_preview_layout;
-            }
-            if (callback) {
-                callback(cross3dgs::MakeTrainingPreviewLayout(
-                        cameras[0].width, cameras[0].height));
-            }
-        }
+        NotifyLayout(cross3dgs::MakeTrainingPreviewLayout(
+                cameras[0].width, cameras[0].height));
         NotifyLog("Optimization started");
         const auto optimization_loop_start = Clock::now();
         for (uint32_t iteration = 0; iteration < iterations; iteration++) {
@@ -349,6 +371,13 @@ RunResult RunTraining(const TrainingRequest& request) {
                 const double seconds = std::chrono::duration<double>(
                         Clock::now() - training_start).count();
                 loss_curve.push_back({completed, final_loss, seconds});
+                if (completed == 1 || completed % 500 == 0 || completed == iterations) {
+                    std::ostringstream progress;
+                    progress << "Optimization " << completed << "/" << iterations
+                             << " in " << std::fixed << std::setprecision(1) << seconds
+                             << " s, last step " << step_milliseconds.back() << " ms";
+                    NotifyLog(progress.str());
+                }
                 NotifyProgress(static_cast<int>(completed),
                                static_cast<int>(iterations), final_loss,
                                seconds);
@@ -691,6 +720,12 @@ Engine& Engine::instance() {
     return engine;
 }
 
+Engine::~Engine() {
+    g_cancel = true;
+    if (g_thread.joinable()) g_thread.join();
+    releaseViewer();
+}
+
 void Engine::setCallbacks(EngineCallbacks callbacks) {
     std::lock_guard<std::mutex> lock(g_callbacks_mutex);
     g_callbacks = std::move(callbacks);
@@ -705,18 +740,26 @@ bool Engine::setTileBinCapacity(uint32_t value) {
 }
 
 bool Engine::startTraining(const TrainingRequest& request) {
-    if (request.iterations == 0 || request.sh_degree > 3 ||
-        !(request.ssim_weight >= 0.0f && request.ssim_weight <= 1.0f) ||
-        (request.density_strategy != "fixed" &&
-         request.density_strategy != "mcmc") ||
-        (request.view_order != "cyclic" && request.view_order != "random") ||
-        (request.adam_moments != "bf16" && request.adam_moments != "fp32") ||
-        !cross3dgs::ParseSpeedMode(request.speed_mode) ||
-        request.image_dir.empty() || request.sparse_dir.empty()) {
+    if (request.iterations == 0 || request.image_dir.empty() || request.sparse_dir.empty()) {
+        return false;
+    }
+    if (request.instantgs) {
+#ifndef CROSS_3DGS_WITH_INSTANTGS
+        return false;
+#else
+        if (request.sh_degree != 3 || request.density_strategy != "instantgs") return false;
+#endif
+    } else if (request.sh_degree > 3 ||
+               !(request.ssim_weight >= 0.0f && request.ssim_weight <= 1.0f) ||
+               (request.density_strategy != "fixed" && request.density_strategy != "mcmc") ||
+               (request.view_order != "cyclic" && request.view_order != "random") ||
+               (request.adam_moments != "bf16" && request.adam_moments != "fp32") ||
+               !cross3dgs::ParseSpeedMode(request.speed_mode)) {
         return false;
     }
     if (g_running.exchange(true)) return false;
     if (g_thread.joinable()) g_thread.join();
+    releaseViewer();
     g_cancel = false;
     g_thread = std::thread([request]() {
         RunResult result;
@@ -726,16 +769,22 @@ bool Engine::startTraining(const TrainingRequest& request) {
             result.exit_code = 2;
             result.message =
                     std::string("Optimization failed: ") + error.what();
-            NotifyLog(result.message);
+            if (!g_cancel.load()) NotifyLog(result.message);
         } catch (...) {
             result.exit_code = 2;
             result.message = "Optimization failed with an unknown error";
             NotifyLog(result.message);
         }
+        if (g_cancel.load()) result = {1, "Stopped", {}};
         g_running = false;
         NotifyFinished(result.exit_code, result.message, result.ply_path);
     });
     return true;
+}
+
+void Engine::releaseViewer() {
+    std::lock_guard<std::mutex> lock(g_viewer_mutex);
+    g_viewer = {};
 }
 
 void Engine::requestStop() { g_cancel = true; }
@@ -749,7 +798,7 @@ bool Engine::prepareViewer(const std::string& scene_dir,
                            const std::string& reference_image_name,
                            const std::string& frame_priors_path,
                            const std::string& gravity_up_ply_path,
-                           uint32_t sh_degree) {
+                           uint32_t sh_degree, bool instantgs) {
     if (g_running.load()) return false;
     try {
         const auto scene =
@@ -785,7 +834,8 @@ bool Engine::prepareViewer(const std::string& scene_dir,
                                            orbit.yaw_axis)));
             NotifyLog("Saved " + gravity_up_ply_path);
         }
-        PublishViewerState(std::move(state), orbit, sh_degree);
+        const float scale = instantgs ? glm::length(glm::vec3(scene.dataset_transform[0])) : 0.0f;
+        PublishViewerState(std::move(state), orbit, sh_degree, scale);
         return true;
     } catch (const std::exception& error) {
         NotifyLog(std::string("Viewer preparation failed: ") + error.what());
@@ -817,7 +867,8 @@ bool Engine::renderOrbit(float yaw, float pitch, float zoom, float pan_x,
                             .gaussian_capacity = g_viewer.gaussians.size(),
                             .tile_size = 16,
                             .tile_bin_capacity = g_tile_bin_capacity.load(),
-                            .sh_degree = g_viewer.sh_degree});
+                            .sh_degree = g_viewer.sh_degree,
+                            .instantgs_world_scale = g_viewer.instantgs_scale});
             g_viewer.renderer->uploadState(g_viewer.gaussians);
             g_viewer.render_width = camera.width;
             g_viewer.render_height = camera.height;

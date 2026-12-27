@@ -148,6 +148,7 @@ struct DeviceCaps {
     uint32_t min_subgroup_size = 0;
     uint32_t max_subgroup_size = 0;
     uint32_t max_workgroup_invocations = 0;
+    uint32_t max_compute_groups_x = 0;
     uint32_t max_shared_memory = 0;
     uint32_t max_storage_buffer_bindings = 0;
     uint64_t max_storage_buffer_range = 0;

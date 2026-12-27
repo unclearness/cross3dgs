@@ -1,0 +1,74 @@
+#version 450
+// Radix sort, exclusive scan of each digit across partitions.
+// Adapted from VkSplat (MIT, see sort_upsweep.comp).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "subgroup.glsl"
+#ifdef SINGLE_WAVE_SCAN
+layout(local_size_x = WAVE_WIDTH) in;
+#else
+layout(local_size_x = 256) in;
+#endif
+layout(std430, binding = 0) readonly buffer State { uint v[]; } state;
+layout(std430, binding = 1) writeonly buffer GlobalHistogram { uint v[]; } global_histogram;
+layout(std430, binding = 2) buffer PartitionHistogram { uvec4 v[]; } partition_histogram;
+layout(push_constant) uniform Params { uint pass; uint shift; } pc;
+shared uint intermediate[8];
+
+// Each digit has one four-partition vector per row. An incomplete
+// vector may still contain counts from the previous draw.
+uvec4 loadCounts(uint start, uint partitions, uint digit) {
+    uint off = (start / 4u) * 256u + digit;
+    uvec4 a = start < partitions ? partition_histogram.v[off] : uvec4(0u);
+    if (start + 4u > partitions) {
+        a = mix(uvec4(0u), a,
+                lessThan(start + uvec4(0u, 1u, 2u, 3u), uvec4(partitions)));
+    }
+    return a;
+}
+
+uvec4 exclusive(uvec4 a) {
+    return uvec4(0u, a.x, a.x + a.y, a.x + a.y + a.z);
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint index = gl_SubgroupID * WAVE_WIDTH + lane;
+    uint digit = gl_WorkGroupID.x;
+    uint partitions = (state.v[ST_SORT_COUNT] + 2047u) / 2048u;
+    uint block_base = 0u;
+    // Two vectors per lane double the span of a block-wide scan
+    // without increasing the workgroup size.
+    for (uint base = 0u; base < partitions; base += gl_WorkGroupSize.x * 8u) {
+        uint start = base + index * 8u;
+        uint off = (start / 4u) * 256u + digit;
+        uvec4 a = loadCounts(start, partitions, digit);
+        uvec4 b = loadCounts(start + 4u, partitions, digit);
+        uvec4 lo = exclusive(a);
+        uvec4 hi = exclusive(b) + (lo.w + a.w);
+        uint sum = hi.w + b.w;
+        uint prior = subgroupExclusiveAdd(sum);
+        uint total = subgroupAdd(sum);
+#ifdef SINGLE_WAVE_SCAN
+        prior += block_base;
+        block_base += total;
+#else
+        if (subgroupElect()) intermediate[gl_SubgroupID] = total;
+        barrier();
+
+        uint subtotal = lane < 256u / WAVE_WIDTH ? intermediate[lane] : 0u;
+        uint upper = subgroupExclusiveAdd(subtotal);
+        prior += subgroupShuffle(upper, gl_SubgroupID) + block_base;
+        block_base += subgroupShuffle(upper, 256u / WAVE_WIDTH);
+#endif
+        if (start < partitions) partition_histogram.v[off] = lo + prior;
+        if (start + 4u < partitions) partition_histogram.v[off + 256u] = hi + prior;
+#ifndef SINGLE_WAVE_SCAN
+        barrier();
+#endif
+    }
+    // One writer per digit replaces one global atomic per partition/digit.
+    if (index == 0u) global_histogram.v[pc.pass * 256u + digit] = block_base;
+}

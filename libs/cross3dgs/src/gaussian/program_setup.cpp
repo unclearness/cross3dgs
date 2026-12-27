@@ -72,6 +72,8 @@ detail::GaussianBuildOptions GaussianForwardProgram::Impl::selectSchedule(
         config.ssim_weight < 0.0f ||
         std::abs(config.l1_weight + config.ssim_weight - 1.0f) > 1e-6f ||
         config.tile_bin_capacity == 0 || config.tile_bin_capacity > 8192 ||
+        !std::isfinite(config.instantgs_world_scale) || config.instantgs_world_scale < 0 ||
+        (config.instantgs_world_scale > 0 && (config.enable_backward || config.enable_mip3d_filter)) ||
         (config.enable_optimizer && !config.enable_backward) ||
         (config.enable_mcmc && !config.enable_optimizer) ||
         (config.enable_mcmc &&
@@ -121,8 +123,21 @@ detail::GaussianBuildOptions GaussianForwardProgram::Impl::selectSchedule(
     const uint64_t storage_range = program.deviceCaps().max_storage_buffer_range;
     split_sh_rest_storage = config.force_split_sh_rest_storage ||
                             (storage_range != 0 && sh_rest_full_bytes > storage_range);
-    if (split_sh_rest_storage &&
-        (storage_range == 0 || sh_rest_shard_bytes > storage_range)) {
+    if (!config.enable_backward && split_sh_rest_storage &&
+        (sh_rest_shard_bytes > storage_range || config.instantgs_world_scale > 0.0f)) {
+        // The two coefficient shards used for training cannot hold a
+        // two-million-Gaussian capture at a 128 MiB descriptor limit.
+        // For playback, consecutive Gaussians can share a descriptor
+        // and upload directly from the checkpoint without repacking.
+        const size_t limit = storage_range / (12 * sizeof(glm::vec4));
+        if (!limit) throw std::runtime_error("storage range too small for SH coefficients");
+        const size_t pages = std::max<size_t>(2, (config.gaussian_capacity + limit - 1) / limit);
+        if (pages + 10 > program.deviceCaps().max_storage_buffer_bindings) {
+            throw std::runtime_error("insufficient storage bindings for the viewer model");
+        }
+        viewer_sh_rows = (config.gaussian_capacity + pages - 1) / pages;
+    } else if (split_sh_rest_storage &&
+               (storage_range == 0 || sh_rest_shard_bytes > storage_range)) {
         throw std::runtime_error("split SH-rest shard exceeds maxStorageBufferRange");
     }
     if (split_sh_rest_storage && config.enable_igs) {
@@ -517,12 +532,19 @@ void GaussianForwardProgram::Impl::createBuffers(
             BufferDesc(gpu::ScalarType::F32, 4, config.gaussian_capacity));
     sh_dc = program.createBuffer(
             BufferDesc(gpu::ScalarType::F32, 4, config.gaussian_capacity));
-    sh_rest = program.createBuffer(
-            BufferDesc(gpu::ScalarType::F32, 4,
-                       config.gaussian_capacity * (split_sh_rest_storage ? 6u : 12u)));
-    if (split_sh_rest_storage) {
-        sh_rest_b = program.createBuffer(
-                BufferDesc(gpu::ScalarType::F32, 4, config.gaussian_capacity * 6u));
+    if (viewer_sh_rows) {
+        for (size_t first = 0; first < config.gaussian_capacity; first += viewer_sh_rows) {
+            const size_t rows = std::min(viewer_sh_rows, config.gaussian_capacity - first);
+            viewer_sh_pages.push_back(program.createBuffer(
+                    BufferDesc(gpu::ScalarType::F32, 4, rows * 12)));
+        }
+        sh_rest = viewer_sh_pages.front();
+    } else {
+        const size_t rows = config.gaussian_capacity * (split_sh_rest_storage ? 6u : 12u);
+        sh_rest = program.createBuffer(BufferDesc(gpu::ScalarType::F32, 4, rows));
+        if (split_sh_rest_storage) {
+            sh_rest_b = program.createBuffer(BufferDesc(gpu::ScalarType::F32, 4, rows));
+        }
     }
     projected = program.createBuffer(
             BufferDesc(gpu::ScalarType::F32, 4, config.gaussian_capacity));

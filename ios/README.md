@@ -87,6 +87,14 @@ and iOS ends the app right after the scene loads; the script then waits until
 each image from disk only when it uploads it and frees the trainer before
 evaluation. Training is unchanged.
 
+For [InstantGS](../docs/instantgs.md) select `--config configs/instantgs.json`
+and a new host output directory. The iOS build includes this trainer by
+default. For an existing build directory reconfigure with
+`-DCROSS_3DGS_IOS_INSTANTGS=ON`. GLSL is embedded in the library. The
+preset streams target batches and uses temporary file-backed storage for
+decoded images. Leave free space for those images, the PLY and the
+checkpoint. `-DCROSS_3DGS_IOS_INSTANTGS=OFF` builds the standard apps only.
+
 To copy a single file by hand:
 
 ```sh

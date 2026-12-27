@@ -63,6 +63,10 @@ BOOL E2eDirectoryHasFiles(NSString* path);
 - (nullable NSMutableDictionary*)loadManifest;
 // Throws (NSException) when directory already holds files.
 - (void)requireEmpty:(NSString*)directory label:(NSString*)label;
+// Copies only registered training inputs, optional frame priors and the
+// extract/SfM screenshots. Verifies each copy against the completed run.
+// Returns its manifest, raising an exception for missing or changed inputs.
+- (NSDictionary*)reuseRegistrationFrom:(E2eWorkspace*)source;
 - (NSString*)relative:(NSString*)path;
 // SHA-256 of every artifact under the evidence roots (Android
 // ProjectEvidence.inventory), excluding the manifest itself.
@@ -95,6 +99,12 @@ BOOL E2eDirectoryHasFiles(NSString* path);
 - (NSArray<E2eCaptureRecord*>*)listComplete;
 @end
 
+// A new capture uses InstantGS when bundled. An explicit trainer wins;
+// Cross3DGS-only controls and older manifests preserve the regular path.
+NSString* E2eLaunchTrainer(NSDictionary* _Nullable manifest,
+                           NSString* _Nullable requested,
+                           BOOL standardControls, BOOL instantAvailable);
+
 // Default manifest for a new run (Android ProjectManifest.create plus the
 // pipeline configuration record).
 NSMutableDictionary* E2eNewManifest(NSString* runId, NSString* preset,
@@ -114,6 +124,5 @@ NSDictionary* E2ePipelineConfig(NSInteger frameTargetCount,
                                 NSString* preset, NSInteger tileBinCapacity,
                                 BOOL sfmLivePreview,
                                 NSDictionary* sfmConfig);
-NSDictionary* E2eEnvironment(void);
 
 NS_ASSUME_NONNULL_END

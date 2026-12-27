@@ -76,6 +76,10 @@ struct GaussianForwardProgram::Impl {
     gpu::BufferVariable camera, camera_atlas;
     gpu::BufferVariable means, scales_opacity, rotations, sh_dc, sh_rest;
     gpu::BufferVariable sh_rest_b;
+    // Large forward-only models use contiguous ranges of complete SH
+    // records. The first range also occupies the usual sh_rest binding.
+    size_t viewer_sh_rows = 0;
+    std::vector<gpu::BufferVariable> viewer_sh_pages;
     gpu::BufferVariable projected, conic_opacity, rgb, tile_rect;
     gpu::BufferVariable gaussian_tile_counts, gaussian_tile_offsets;
     gpu::BufferVariable tile_counts, tile_offsets;

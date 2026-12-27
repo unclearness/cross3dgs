@@ -8,8 +8,8 @@ Capture -> Extract frames -> SfM (SIFT, matching, mapping) -> 3DGS optimization 
 
 It records a video with ARCore, extracts sharp frames, runs CPU COLMAP
 ([`libs/cross3dgs_sfm`](../libs/cross3dgs_sfm/README.md)) with the ARCore
-camera positions, gravity, and intrinsics as priors, trains with the
-Cross3DGS core, and opens an orbit viewer. It is a separate app from the
+camera positions, gravity, and intrinsics as priors, trains with InstantGS
+or Cross3DGS, and opens an orbit viewer. It is a separate app from the
 training app `:app` ([README.md](README.md)).
 
 ## Build
@@ -24,17 +24,20 @@ git submodule update --init external/colmap
 adb install -r android\e2e\build\outputs\apk\release\e2e-release.apk
 ```
 
-`-SkipSfmBuild` reuses an SfM library built earlier. The device needs ARCore
-(Google Play Services for AR).
+The script rebuilds SfM incrementally and checks that the APK contains
+that library. Gradle verifies its SHA-256 and source inputs against the
+adjacent `.sha256` file even with `-SkipSfmBuild` or a custom
+`-PsfmJniDir`. If the check fails, run the build above without skipping SfM.
+A Gradle clean alone leaves the external library unchanged.
+
+The device needs ARCore (Google Play Services for AR).
 
 ## Use
 
-1. Tap **Extract frames** to set how many frames to extract (8 to 240,
-   default 60), and **3DGS settings** or **Preset** to choose the training
-   budget:
-   - Demo: SH degree 3, MCMC, 250k Gaussians, 3k updates
-   - Full: the standard-quality setting, SH degree 3, MCMC, 1M Gaussians,
-     30k updates
+1. New runs start with 60 frames and **InstantGS**. Use **Extract frames**
+   to change the count (8 to 240). Tap **InstantGS** to choose Cross3DGS
+   and its Demo (3k updates, 250k Gaussians) or Full (30k updates, 1M
+   Gaussians) preset. Both use SH degree 3 and MCMC.
 2. Tap **Capture**, walk slowly around the subject, and tap **Stop
    recording**. The remaining stages run automatically, and the status line
    shows the current step and its progress. During optimization the view
@@ -113,7 +116,24 @@ opens a finished run in the viewer from a chosen registered camera.
 `--ez shared_intrinsics true|false` set the SfM choices of the run, and
 `--es import_video <path>` starts a run from a video file on the phone
 that the app can read.
-`--es speed_mode quality|normal|fast` sets the speed mode of the run (default
+
+For an end-to-end replay, use **Run saved capture** or pass
+`--es capture_bundle <absolute-path-to-sealed-capture>` with a new
+`--es run_id`. The app extracts frames from the recording and runs SfM.
+With 60 frames the native log reports 297 sequential pairs. Use
+`--es sfm_matching exhaustive` to compare all 1,770 pairs.
+
+[InstantGS](../docs/instantgs.md) is the default for a new run. It uses the
+registered pinhole cameras, 999 updates, a maximum of 2.4 million Gaussians
+and a batch pair capacity of 16,777,216. The settings dialog lets you
+change the update count and Gaussian capacity. The project records
+`optimization_config.trainer`. Projects without that field use Cross3DGS.
+Both trainers write `splat.ply` and `checkpoint.d3gs` for the same viewer.
+Select a method explicitly with `--es trainer instantgs` or
+`--es trainer cross3dgs`. With no explicit trainer, a `preset` or
+`speed_mode` extra selects Cross3DGS for compatibility.
+
+For Cross3DGS, `--es speed_mode quality|normal|fast` sets the mode (default
 `fast`, see [../docs/speedup.md](../docs/speedup.md)); the 3DGS settings
 dialog has the same choice, and `optimization_config.speed_mode` in the
 manifest records it.

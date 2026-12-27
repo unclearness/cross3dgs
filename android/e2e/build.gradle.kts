@@ -3,6 +3,9 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val cmakeVersion = "3.31.6"
+val sfmJniDir = providers.gradleProperty("sfmJniDir")
+
 android {
     namespace = "org.unclearness.cross3dgs.e2e"
     compileSdk = 36
@@ -29,7 +32,7 @@ android {
     externalNativeBuild {
         cmake {
             path = file("../app/src/main/cpp/CMakeLists.txt")
-            version = "3.31.6"
+            version = cmakeVersion
         }
     }
     buildTypes {
@@ -49,7 +52,7 @@ android {
     // libcross3dgs_sfm_jni.so from scripts/build_android_sfm.ps1 (CPU COLMAP
     // SfM, libs/cross3dgs_sfm); built outside Gradle because it needs the
     // vcpkg toolchain.
-    providers.gradleProperty("sfmJniDir").orNull?.let { directory ->
+    sfmJniDir.orNull?.let { directory ->
         sourceSets["main"].jniLibs.srcDir(file(directory))
     }
     lint { disable += "ChromeOsAbiSupport" }
@@ -70,21 +73,20 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 }
 
-val verifySfmJni by tasks.registering {
-    doLast {
-        // Unconditional: the app loads libcross3dgs_sfm_jni.so for every SfM
-        // run, so an APK without it installs fine and then dies on the first
-        // reconstruction. There is no valid e2e build without the library,
-        // so there is no opt-out.
-        val root = providers.gradleProperty("sfmJniDir")
-            .orNull?.let(::file)
-        check(root != null &&
-            root.resolve("arm64-v8a/libcross3dgs_sfm_jni.so").isFile) {
-            "E2E builds require -PsfmJniDir=<jniLibs root> containing " +
-                "arm64-v8a/libcross3dgs_sfm_jni.so (scripts/build_android_sfm.ps1; " +
-                "the app loads it for SfM and crashes on first reconstruction " +
-                "without it)"
+// Gradle only packages this external library. Check it even for incremental
+// builds and when -SkipSfmBuild was used in the PowerShell wrapper.
+val sdkRoot = androidComponents.sdkComponents.sdkDirectory
+val verifySfmJni by tasks.registering(Exec::class) {
+    val verifyScript = rootProject.file("../scripts/sfm_artifact.cmake")
+    val jniRoot = sfmJniDir.orNull?.let { file(it) }
+    doFirst {
+        checkNotNull(jniRoot) {
+            "E2E builds require -PsfmJniDir=<jniLibs root>. Run scripts/build_android_e2e.ps1."
         }
+        val bin = sdkRoot.get().dir("cmake/$cmakeVersion/bin").asFile
+        val cmake = bin.resolve("cmake.exe").takeIf { it.isFile } ?: bin.resolve("cmake")
+        val library = jniRoot.resolve("arm64-v8a/libcross3dgs_sfm_jni.so")
+        commandLine(cmake, "-DSFM_PLATFORM=android", "-DSFM_LIBRARY=$library", "-P", verifyScript)
     }
 }
 tasks.named("preBuild") { dependsOn(verifySfmJni) }

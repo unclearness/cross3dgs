@@ -2,8 +2,8 @@
 
 usage: android_ab.py ROOT OUT SERIAL CKPT_SHA256 CONFIGS [ITERATIONS] [ROUNDS]
 
-Each config is (adam_moments, perf_flags); see VARIANTS and
-docs/perf_survey_experiment_log.md. Every run starts from desktop_base.ckpt
+Each config selects adam_moments and perf_flags as defined in VARIANTS
+and docs/speedup.md. Every run starts from desktop_base.ckpt
 (a desktop bicycle checkpoint from `cross_3dgs_train --output-checkpoint`,
 pushed to the app's files directory; fixed density, 1M Gaussians) after the
 battery cools to COOL_LIMIT_C (env, default 31.0). Finished runs
@@ -11,9 +11,8 @@ battery cools to COOL_LIMIT_C (env, default 31.0). Finished runs
 same command. ANDROID_PACKAGE (env) selects the app; the default is the
 training app.
 
-The log's numbers were taken before the speed modes existed. perf_flags now
-add to the app's speed mode (default fast), so "base" is no longer the
-camera-ready behavior.
+perf_flags add to the selected speed mode. The "base" configuration
+uses the app default, fast.
 """
 import csv
 import json

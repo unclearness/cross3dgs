@@ -19,6 +19,11 @@ object NativeBridge {
     }
 
     external fun queryDeviceCaps(): String
+    external fun startInstantTraining(
+        sceneDir: String, outputDir: String, imageDir: String, sparseDir: String,
+        updates: Int, capacity: Int, pairCapacity: Int, seed: Int,
+        previewEvery: Int, panels: Boolean,
+    ): Boolean
     external fun startTraining(
         sceneDir: String,
         outputDir: String,
@@ -72,6 +77,7 @@ object NativeBridge {
     /** Captions of the photo, render and loss panels. */
     external fun trainingPreviewLabels(): Array<String>
 
+    external fun releaseViewer()
     external fun requestStop()
     external fun isRunning(): Boolean
     external fun setSurface(surface: Surface?)
@@ -89,6 +95,7 @@ object NativeBridge {
         // run without usable gravity priors writes nothing either.
         gravityUpPlyPath: String,
         shDegree: Int,
+        instantgs: Boolean,
     ): Boolean
     /**
      * Shows an RGBA8 frame (e.g. the SfM live preview) on the surface,

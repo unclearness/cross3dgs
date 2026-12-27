@@ -24,6 +24,7 @@
 #include "cross3dgs/dataset.h"
 #include "cross3dgs/gaussian_forward.h"
 #include "cross3dgs/gaussian_state.h"
+#include "cross3dgs/instant/run.h"
 #include "cross3dgs/gpu/gpu_program.h"
 #include "cross3dgs/orbit_view.h"
 #include "cross3dgs/speed_mode.h"
@@ -120,6 +121,7 @@ struct ViewerState {
     uint32_t sh_degree = 0;
     uint32_t render_width = 0;
     uint32_t render_height = 0;
+    float instantgs_scale = 0.0f;
     std::unique_ptr<GaussianForwardProgram> renderer;
 };
 ViewerState g_viewer;
@@ -216,17 +218,6 @@ std::string ViewFilename(size_t view) {
     return name.str();
 }
 
-double Median(std::vector<double> values) {
-    if (values.empty()) return 0.0;
-    const size_t middle = values.size() / 2;
-    std::nth_element(values.begin(), values.begin() + middle, values.end());
-    const double upper = values[middle];
-    if (values.size() % 2 != 0) return upper;
-    const double lower =
-            *std::max_element(values.begin(), values.begin() + middle);
-    return 0.5 * (lower + upper);
-}
-
 size_t CountNonFinite(const std::vector<glm::vec4>& values) {
     size_t count = 0;
     for (const auto& value : values) {
@@ -242,14 +233,20 @@ void PublishResults(const ResultFiles& results) {
     g_results = results;
 }
 
+void ReleaseViewer() {
+    std::lock_guard<std::mutex> lock(g_viewer_mutex);
+    g_viewer = {};
+}
+
 void PublishViewerState(GaussianStateCpu state,
                         const cross3dgs::OrbitReference& orbit,
-                        uint32_t sh_degree) {
+                        uint32_t sh_degree, float instantgs_scale = 0.0f) {
     std::lock_guard<std::mutex> lock(g_viewer_mutex);
     g_viewer.renderer.reset();
     g_viewer.gaussians = std::move(state);
     g_viewer.orbit = orbit;
     g_viewer.sh_degree = sh_degree;
+    g_viewer.instantgs_scale = instantgs_scale;
     g_viewer.render_width = 0;
     g_viewer.render_height = 0;
 }
@@ -259,6 +256,67 @@ struct RunResult {
     std::string message;
     std::string ply_path;
 };
+
+RunResult RunInstant(const cross3dgs::instant::RunOptions& options,
+                     uint32_t preview_every, bool panels) {
+    cross3dgs::instant::MobileCallbacks callbacks;
+    callbacks.every = preview_every;
+    callbacks.panels = panels;
+    callbacks.cancelled = [] { return g_cancel.load(); };
+    callbacks.progress = NotifyProgress;
+    callbacks.layout = [](const cross3dgs::TrainingPreviewLayout& layout) {
+        std::lock_guard<std::mutex> lock(g_training_preview_mutex);
+        g_training_preview_layout = layout;
+    };
+    callbacks.show = [](const FloatImage& image) {
+        cross3dgs_android::SurfaceRenderer::instance().show(image);
+    };
+    NotifyLog("InstantGS: preparing the scene and Vulkan pipelines");
+    const auto summary = cross3dgs::instant::RunMobile(options, callbacks);
+    ResultFiles files;
+    for (size_t i = 0; i < std::min(files.targets.size(), summary.views); ++i) {
+        const auto name = ViewFilename(i);
+        files.targets[i] = options.images / "target" / name;
+        files.renders[i] = options.images / "render" / name;
+    }
+    files.ready = summary.views != 0;
+    PublishResults(files);
+    return {0, cross3dgs::instant::CompletionMessage(summary), options.ply.string()};
+}
+
+// Both training engines use the same worker, stop request and result publication.
+template <class Work>
+jboolean StartTrainingWorker(Work work) {
+    if (g_running.exchange(true)) return JNI_FALSE;
+    if (g_thread.joinable()) g_thread.join();
+    {
+        std::lock_guard<std::mutex> lock(g_results_mutex);
+        g_results = {};
+    }
+    ReleaseViewer();
+    g_cancel = false;
+    try {
+        g_thread = std::thread([work = std::move(work)] {
+            RunResult result;
+            try {
+                result = work();
+            } catch (const std::exception& error) {
+                result.message = std::string("Optimization failed: ") + error.what();
+            } catch (...) {
+                result.message = "Optimization failed with an unknown error";
+            }
+            if (g_cancel.load()) result = {1, "Stopped", {}};
+            if (result.exit_code != 0) NotifyLog(result.message);
+            g_running = false;
+            NotifyFinished(result.exit_code, result.message, result.ply_path);
+        });
+    } catch (const std::exception& error) {
+        g_running = false;
+        NotifyLog(error.what());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
 
 RunResult RunTraining(const std::filesystem::path& scene_dir,
                       const std::filesystem::path& output_dir,
@@ -1430,6 +1488,27 @@ Java_org_unclearness_cross3dgs_NativeBridge_queryDeviceCaps(
 }
 
 JNIEXPORT jboolean JNICALL
+Java_org_unclearness_cross3dgs_NativeBridge_startInstantTraining(
+        JNIEnv* env, jclass, jstring scene_dir, jstring output_dir,
+        jstring image_dir, jstring sparse_dir, jint updates, jint capacity,
+        jint pair_capacity, jint seed, jint preview_every, jboolean panels) {
+    if (updates <= 0 || capacity < 0 || pair_capacity < 0 ||
+        seed < 0 || preview_every < 0) return JNI_FALSE;
+    try {
+        auto options = cross3dgs::instant::MobileOptions(
+                FromJString(env, scene_dir), FromJString(env, image_dir),
+                FromJString(env, sparse_dir), FromJString(env, output_dir),
+                updates, capacity, pair_capacity, seed);
+        return StartTrainingWorker([options = std::move(options), preview_every, panels] {
+            return RunInstant(options, preview_every, panels == JNI_TRUE);
+        });
+    } catch (const std::exception& error) {
+        NotifyLog(error.what());
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
 Java_org_unclearness_cross3dgs_NativeBridge_startTraining(
         JNIEnv* env, jclass, jstring scene_dir, jstring output_dir,
         jstring image_dir, jstring sparse_dir,
@@ -1449,11 +1528,9 @@ Java_org_unclearness_cross3dgs_NativeBridge_startTraining(
         sh_degree < 0 || sh_degree > 3 ||
         gaussian_capacity < 0 ||
         !(mcmc_clone_offset >= 0.0f) ||
-        !(mcmc_gradient_sampling >= 0.0f) ||
-        g_running.exchange(true)) {
+        !(mcmc_gradient_sampling >= 0.0f)) {
         return JNI_FALSE;
     }
-    if (g_thread.joinable()) g_thread.join();
     const auto scene = FromJString(env, scene_dir);
     const auto output = FromJString(env, output_dir);
     const auto images = FromJString(env, image_dir);
@@ -1471,62 +1548,32 @@ Java_org_unclearness_cross3dgs_NativeBridge_startTraining(
             force_atomic_free_exact == JNI_TRUE;
     if (images.empty() || sparse.empty() ||
         (density != "fixed" && density != "mcmc")) {
-        g_running = false;
         return JNI_FALSE;
     }
     if ((order != "cyclic" && order != "random") ||
         (moments != "bf16" && moments != "fp32")) {
-        g_running = false;
         return JNI_FALSE;
     }
     if (candidate != "auto" && candidate != "exact_pair_gather" &&
         candidate != "pixel_subgroup_cas" &&
         candidate != "per_splat_cas" &&
         candidate != "per_splat_pair_reduce") {
-        g_running = false;
         return JNI_FALSE;
     }
-    {
-        std::lock_guard<std::mutex> lock(g_results_mutex);
-        g_results = {};
-    }
-    g_cancel = false;
-    g_thread = std::thread([scene, output, images, sparse,
-                            iterations, view_limit,
-                            progress_every, stochastic_samples, ssim_weight,
-                            checkpoint, sh_degree, density,
-                            gaussian_capacity, order, moments,
-                            full_image_ssim_enabled, clone_offset,
-                            gradient_sampling, force_atomic_free_exact_enabled,
-                            candidate]() {
-        RunResult result;
-        try {
-            result = RunTraining(
-                    scene, output, images, sparse,
-                    static_cast<uint32_t>(iterations),
-                    static_cast<uint32_t>(view_limit),
-                    static_cast<uint32_t>(progress_every),
-                    static_cast<uint32_t>(stochastic_samples),
-                    static_cast<float>(ssim_weight), checkpoint,
-                    static_cast<uint32_t>(sh_degree), density,
-                    static_cast<size_t>(gaussian_capacity),
-                    order, moments,
-                    full_image_ssim_enabled, clone_offset, gradient_sampling,
-                    force_atomic_free_exact_enabled, candidate);
-        } catch (const std::exception& error) {
-            result.exit_code = 2;
-            result.message =
-                    std::string("Optimization failed: ") + error.what();
-            NotifyLog(result.message);
-        } catch (...) {
-            result.exit_code = 2;
-            result.message = "Optimization failed with an unknown error";
-            NotifyLog(result.message);
-        }
-        g_running = false;
-        NotifyFinished(result.exit_code, result.message, result.ply_path);
+    return StartTrainingWorker([=] {
+        return RunTraining(
+                scene, output, images, sparse,
+                static_cast<uint32_t>(iterations),
+                static_cast<uint32_t>(view_limit),
+                static_cast<uint32_t>(progress_every),
+                static_cast<uint32_t>(stochastic_samples),
+                static_cast<float>(ssim_weight), checkpoint,
+                static_cast<uint32_t>(sh_degree), density,
+                static_cast<size_t>(gaussian_capacity),
+                order, moments,
+                full_image_ssim_enabled, clone_offset, gradient_sampling,
+                force_atomic_free_exact_enabled, candidate);
     });
-    return JNI_TRUE;
 }
 
 JNIEXPORT void JNICALL
@@ -1739,6 +1786,11 @@ Java_org_unclearness_cross3dgs_NativeBridge_orbitPitchRange(JNIEnv* env,
     return result;
 }
 
+JNIEXPORT void JNICALL
+Java_org_unclearness_cross3dgs_NativeBridge_releaseViewer(JNIEnv*, jclass) {
+    ReleaseViewer();
+}
+
 JNIEXPORT jboolean JNICALL
 Java_org_unclearness_cross3dgs_NativeBridge_renderOrbit(
         JNIEnv*, jclass, jfloat yaw, jfloat pitch, jfloat zoom,
@@ -1761,7 +1813,8 @@ Java_org_unclearness_cross3dgs_NativeBridge_renderOrbit(
                             .gaussian_capacity = g_viewer.gaussians.size(),
                             .tile_size = 16,
                             .tile_bin_capacity = g_tile_bin_capacity.load(),
-                            .sh_degree = g_viewer.sh_degree});
+                            .sh_degree = g_viewer.sh_degree,
+                            .instantgs_world_scale = g_viewer.instantgs_scale});
             g_viewer.renderer->uploadState(g_viewer.gaussians);
             g_viewer.render_width = camera.width;
             g_viewer.render_height = camera.height;
@@ -1787,7 +1840,7 @@ Java_org_unclearness_cross3dgs_NativeBridge_prepareViewer(
         JNIEnv* env, jclass, jstring scene_dir, jstring image_dir,
         jstring sparse_dir, jstring checkpoint_path,
         jstring reference_image_name, jstring frame_priors_path,
-        jstring gravity_up_ply_path, jint sh_degree) {
+        jstring gravity_up_ply_path, jint sh_degree, jboolean instantgs) {
     if (g_running.load()) return JNI_FALSE;
     try {
         const auto scene = cross3dgs::LoadColmapScene(
@@ -1830,8 +1883,9 @@ Java_org_unclearness_cross3dgs_NativeBridge_prepareViewer(
                                            orbit.yaw_axis)));
             NotifyLog("Saved " + gravity_up_ply);
         }
+        const float scale = instantgs ? glm::length(glm::vec3(scene.dataset_transform[0])) : 0.0f;
         PublishViewerState(std::move(state), orbit,
-                           static_cast<uint32_t>(std::max(sh_degree, 0)));
+                           static_cast<uint32_t>(std::max(sh_degree, 0)), scale);
         return JNI_TRUE;
     } catch (const std::exception& error) {
         NotifyLog(std::string("Viewer preparation failed: ") + error.what());

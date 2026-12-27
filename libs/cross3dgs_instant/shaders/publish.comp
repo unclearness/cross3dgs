@@ -1,0 +1,20 @@
+#version 450
+// Publishes the Gaussian-count dependent dispatch sizes of a density event.
+#include "common.glsl"
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) readonly buffer State { uint v[]; } state;
+layout(std430, binding = 1) writeonly buffer Indirect { uint v[]; } indirect;
+
+void put(uint slot, uint groups) {
+    uvec2 grid = slot == IND_PROBE_ROWS ? dispatchGrid(groups) : uvec2(groups, 1u);
+    indirect.v[4u * slot + 0u] = grid.x;
+    indirect.v[4u * slot + 1u] = grid.y;
+    indirect.v[4u * slot + 2u] = 1u;
+}
+
+void main() {
+    uint n = state.v[ST_N];
+    put(IND_GAUSSIANS, (n + 63u) / 64u);
+    put(IND_SCAN0, (n + SCAN_BLOCK - 1u) / SCAN_BLOCK);
+    put(IND_PROBE_ROWS, (state.v[ST_PROBE_USED] + 63u) / 64u);
+}

@@ -67,6 +67,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
     private lateinit var extractButton: Button
     private lateinit var sfmButton: Button
     private lateinit var optimizeButton: Button
+    private lateinit var trainerButton: Button
     private lateinit var presetButton: Button
     private lateinit var frameTargetButton: Button
     private lateinit var sfmSettingsButton: Button
@@ -77,7 +78,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
     private lateinit var trainingLabels: FrameLayout
     private var preset = OptimizationPreset.DEMO
     private var frameTargetCount = DEFAULT_FRAME_TARGET_COUNT
-    private var optimizationConfig = OptimizationConfig()
+    private var optimizationConfig = OptimizationConfig.instant()
     private var sfmConfig = SfmConfig()
     private val viewerExecutor = Executors.newSingleThreadExecutor()
     // Decodes the frames shown while extraction runs, off the extraction
@@ -192,24 +193,14 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         frameTargetCount = intent.getIntExtra(
             "frame_target_count", manifest.frameTargetCount)
             .coerceIn(MIN_FRAME_TARGET_COUNT, MAX_FRAME_TARGET_COUNT)
-        // A launch-supplied preset must carry its budget with it. Reusing a
-        // capture bundle whose manifest was written at another preset would
-        // otherwise relabel the run without changing iterations or capacity.
-        optimizationConfig = if (intentPreset != null && intentPreset != manifest.preset) {
-            OptimizationConfig.fromPreset(intentPreset)
-                .copy(speedMode = manifest.optimizationConfig.speedMode)
-        } else {
-            manifest.optimizationConfig
-        }
+        optimizationConfig = manifest.launchOptimization(
+            intentPreset,
+            intent.getStringExtra("trainer")?.lowercase(),
+            intent.getStringExtra("speed_mode")?.lowercase(),
+        )
         // Shortens a test run without a settings dialog.
         intent.getIntExtra("iterations", 0).takeIf { it > 0 }?.let {
             optimizationConfig = optimizationConfig.copy(iterations = it)
-        }
-        intent.getStringExtra("speed_mode")?.lowercase()?.let { mode ->
-            require(mode in OptimizationConfig.SPEED_MODES) {
-                "speed_mode must be one of ${OptimizationConfig.SPEED_MODES}: $mode"
-            }
-            optimizationConfig = optimizationConfig.copy(speedMode = mode)
         }
         sfmConfig = manifest.sfmConfig
         intent.getStringExtra("sfm_mapper")?.let { name ->
@@ -225,6 +216,11 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         if (intent.hasExtra("shared_intrinsics")) {
             sfmConfig = sfmConfig.copy(
                 sharedIntrinsics = intent.getBooleanExtra("shared_intrinsics", true))
+        }
+        if (!relaunched && manifest.stage == PipelineStage.CAPTURE &&
+            (preset != manifest.preset || frameTargetCount != manifest.frameTargetCount ||
+                optimizationConfig != manifest.optimizationConfig)) {
+            persistPendingConfiguration()
         }
         buildUi()
         // So that a run resumed at an unstarted SfM stage uses them too.
@@ -290,6 +286,22 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         extractButton = compactButton("Extract") { extractFrames() }
         sfmButton = compactButton("SfM") { runSfm() }
         optimizeButton = compactButton("Optimize") { runOptimization() }
+        trainerButton = compactButton {
+            val names = listOf(OptimizationConfig.STANDARD, OptimizationConfig.INSTANT)
+            AlertDialog.Builder(this)
+                .setTitle("Training method")
+                .setSingleChoiceItems(
+                    arrayOf("Cross3DGS · Demo or Full", "InstantGS · 999 updates"),
+                    names.indexOf(optimizationConfig.trainer),
+                ) { dialog, index ->
+                    optimizationConfig = optimizationConfig.selectTrainer(names[index], preset)
+                    persistPendingConfiguration()
+                    refresh()
+                    dialog.dismiss()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
         presetButton = compactButton {
             preset = if (preset == OptimizationPreset.DEMO) {
                 OptimizationPreset.FULL
@@ -362,7 +374,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         root.addView(buttonRow(captureButton, extractButton, sfmButton, optimizeButton))
         root.addView(buttonRow(importVideoButton, openFinishedButton))
         root.addView(buttonRow(savedCaptureButton, frozenReplayButton))
-        root.addView(buttonRow(presetButton, frameTargetButton))
+        root.addView(buttonRow(trainerButton, presetButton, frameTargetButton))
         root.addView(buttonRow(sfmSettingsButton, optimizationSettingsButton))
         root.addView(progress)
         root.addView(surfaceHost, LinearLayout.LayoutParams(-1, 0, 5f))
@@ -534,6 +546,8 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             setText(value.toString())
             selectAll()
         }
+        val instant = optimizationConfig.isInstant
+        val capacityLimit = if (instant) 3_000_000 else MAX_GAUSSIAN_CAPACITY
         val iterationsInput = numericField(optimizationConfig.iterations)
         val capacityInput = numericField(optimizationConfig.gaussianCapacity)
         val shValues = listOf("0", "1", "2", "3")
@@ -573,19 +587,20 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             addView(iterationsInput)
             addView(TextView(this@E2eActivity).apply { text = "Max Gaussians" })
             addView(capacityInput)
-            addView(TextView(this@E2eActivity).apply { text = "SH degree" })
-            addView(shSpinner)
-            addView(TextView(this@E2eActivity).apply { text = "Density strategy" })
-            addView(densitySpinner)
-            addView(TextView(this@E2eActivity).apply {
-                text = "Speed mode (fast: fastest; quality: same result as without speedups)"
-            })
-            addView(speedSpinner)
+            if (!instant) {
+                addView(TextView(this@E2eActivity).apply { text = "SH degree" })
+                addView(shSpinner)
+                addView(TextView(this@E2eActivity).apply { text = "Density strategy" })
+                addView(densitySpinner)
+                addView(TextView(this@E2eActivity).apply { text = "Speed mode" })
+                addView(speedSpinner)
+            }
         }
         val dialog = AlertDialog.Builder(this)
-            .setTitle("3DGS settings")
-            .setMessage("Large capacities can exhaust device memory. " +
-                "Demo/Full resets these fields to its defaults.")
+            .setTitle(if (instant) "InstantGS settings" else "3DGS settings")
+            .setMessage(if (instant)
+                "Strict raster, SH3 and automatic density control. Large capacities use more memory."
+                else "Changing Demo or Full resets these fields. Large capacities use more memory.")
             .setView(form)
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Apply", null)
@@ -601,12 +616,14 @@ class E2eActivity : Activity(), NativeBridge.Listener {
                     return@setOnClickListener
                 }
                 if (capacity == null || capacity !in
-                    MIN_GAUSSIAN_CAPACITY..MAX_GAUSSIAN_CAPACITY) {
+                    MIN_GAUSSIAN_CAPACITY..capacityLimit) {
                     capacityInput.error =
-                        "Enter $MIN_GAUSSIAN_CAPACITY-$MAX_GAUSSIAN_CAPACITY"
+                        "Enter $MIN_GAUSSIAN_CAPACITY-$capacityLimit"
                     return@setOnClickListener
                 }
-                optimizationConfig = OptimizationConfig(
+                optimizationConfig = if (instant) optimizationConfig.copy(
+                    iterations = iterations, gaussianCapacity = capacity,
+                ) else OptimizationConfig(
                     iterations = iterations,
                     gaussianCapacity = capacity,
                     shDegree = shValues[shSpinner.selectedItemPosition].toInt(),
@@ -683,6 +700,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
                     ""
                 },
                 manifest.optimizationConfig.shDegree,
+                manifest.optimizationConfig.isInstant,
             )
             if (viewerReady) {
                 val range = NativeBridge.orbitPitchRange()
@@ -1221,7 +1239,8 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         val labels = finished.map { candidate ->
             val loaded = runCatching { candidate.load() }.getOrNull()
                 ?: return@map candidate.root.name
-            "${candidate.root.name}\n${loaded.preset.name} · " +
+            val method = if (loaded.optimizationConfig.isInstant) "InstantGS" else loaded.preset.name
+            "${candidate.root.name}\n$method · " +
                 "${loaded.optimizationConfig.iterations} it · " +
                 "${loaded.frameTargetCount} frames"
         }.toTypedArray()
@@ -1334,6 +1353,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
                 screenshot.copyTo(frozenCaptureScreenshot, overwrite = false)
             }
         }
+        frameTargetCount = sourceManifest.frameTargetCount
         manifest = manifest.copy(
             captureId = sourceManifest.captureId,
             runId = workspace.root.name,
@@ -1436,12 +1456,14 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             ?.let { File(it).relativeToOrNull(source.root) }
             ?.let { File(workspace.root, it.path).absolutePath }
             ?: error("source run records no selected SfM model")
+        sfmConfig = sourceManifest.sfmConfig
         val carriedStageTimes = sourceManifest.stageTimesMs.filterKeys { key ->
             key == "extract" || key.startsWith("sfm")
         }
         check("extract" in carriedStageTimes && "sfm_total" in carriedStageTimes) {
             "source run has no extract and SfM stage times to carry"
         }
+        frameTargetCount = sourceManifest.frameTargetCount
         manifest = manifest.copy(
             captureId = sourceManifest.captureId,
             runId = workspace.root.name,
@@ -1872,6 +1894,11 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             stage = PipelineStage.OPTIMIZE,
             preset = preset,
             optimizationConfig = optimizationConfig,
+            // Keep the actual capture and SfM settings when changing only the trainer.
+            pipelineConfig = manifest.pipelineConfig.filterKeys { !it.startsWith("optimizer_") } +
+                ProjectEvidence.pipelineConfig(
+                    frameTargetCount, optimizationConfig, preset, TILE_BIN_CAPACITY,
+                ).filterKeys { it.startsWith("optimizer_") },
             lastError = null,
         )
         workspace.save(manifest)
@@ -1891,34 +1918,44 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         check(NativeBridge.setTileBinCapacity(TILE_BIN_CAPACITY)) {
             "failed to set the tile-Gaussian pair budget"
         }
-        check(NativeBridge.setTrainingPreviewPanels(true)) {
-            "failed to enable the training preview panels"
+        val started = if (runConfig.isInstant) {
+            NativeBridge.startInstantTraining(
+                workspace.root.absolutePath, workspace.output.absolutePath,
+                manifest.imageDirectory, manifest.sparseDirectory,
+                runConfig.iterations, runConfig.gaussianCapacity,
+                OptimizationConfig.INSTANT_PAIR_CAPACITY, seed = 0, previewEvery = 25,
+                panels = true,
+            )
+        } else {
+            check(NativeBridge.setTrainingPreviewPanels(true)) {
+                "failed to enable the training preview panels"
+            }
+            check(NativeBridge.setSpeedMode(runConfig.speedMode)) {
+                "failed to set speed mode ${runConfig.speedMode}"
+            }
+            NativeBridge.startTraining(
+                workspace.root.absolutePath,
+                workspace.output.absolutePath,
+                manifest.imageDirectory,
+                manifest.sparseDirectory,
+                runConfig.iterations,
+                0,
+                25,
+                0,
+                0.2f,
+                "",
+                runConfig.shDegree,
+                runConfig.densityStrategy,
+                runConfig.gaussianCapacity,
+                "random",
+                "fp32",
+                runPreset.fullImageSsim,
+                runPreset.mcmcCloneOffset,
+                runPreset.mcmcGradientSampling,
+                false,
+                "auto",
+            )
         }
-        check(NativeBridge.setSpeedMode(runConfig.speedMode)) {
-            "failed to set speed mode ${runConfig.speedMode}"
-        }
-        val started = NativeBridge.startTraining(
-            workspace.root.absolutePath,
-            workspace.output.absolutePath,
-            manifest.imageDirectory,
-            manifest.sparseDirectory,
-            runConfig.iterations,
-            0,
-            25,
-            0,
-            0.2f,
-            "",
-            runConfig.shDegree,
-            runConfig.densityStrategy,
-            runConfig.gaussianCapacity,
-            "random",
-            "fp32",
-            runPreset.fullImageSsim,
-            runPreset.mcmcCloneOffset,
-            runPreset.mcmcGradientSampling,
-            false,
-            "auto",
-        )
         if (!started) {
             stopService(Intent(this, RunKeepAliveService::class.java))
             recordFailure(IllegalStateException("optimizer already running"))
@@ -1926,7 +1963,8 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             // Optimization runs on a native thread, so it is counted here and
             // released in onFinished rather than through stageThread.
             activeStages.incrementAndGet()
-            setBusy(true, "3DGS optimization: ${runConfig.iterations} updates / " +
+            val trainerName = if (runConfig.isInstant) "InstantGS" else "3DGS"
+            setBusy(true, "$trainerName · ${runConfig.iterations} updates / " +
                 "${runConfig.gaussianCapacity} max Gaussians")
         }
     }
@@ -1981,7 +2019,8 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             extractButton.isEnabled = !busy
             sfmButton.isEnabled = !busy
             optimizeButton.isEnabled = !busy
-            presetButton.isEnabled = !busy
+            trainerButton.isEnabled = !busy
+            presetButton.isEnabled = !busy && !optimizationConfig.isInstant
             frameTargetButton.isEnabled = !busy
             sfmSettingsButton.isEnabled = !busy
             optimizationSettingsButton.isEnabled = !busy
@@ -1991,14 +2030,20 @@ class E2eActivity : Activity(), NativeBridge.Listener {
     }
 
     private fun refresh() {
-        presetButton.text = "Preset: ${preset.name}"
+        trainerButton.text = if (optimizationConfig.isInstant) "InstantGS" else "Cross3DGS"
+        trainerButton.contentDescription = "Change training method, currently " + trainerButton.text
+        presetButton.isEnabled = trainerButton.isEnabled && !optimizationConfig.isInstant
+        presetButton.text = if (optimizationConfig.isInstant) "Strict" else "Preset: ${preset.name}"
         frameTargetButton.text = "Extract frames: $frameTargetCount"
         sfmSettingsButton.text = "SfM ${sfmConfig.mapper.name}" +
             (if (sfmConfig.mapper == SfmMapper.INCREMENTAL) {
                 " ${matchingLabel(sfmConfig.matching)}"
             } else "") +
             (if (sfmConfig.sharedIntrinsics) "" else " per-image K")
-        optimizationSettingsButton.text =
+        optimizationSettingsButton.text = if (optimizationConfig.isInstant) {
+            "InstantGS ${optimizationConfig.iterations}it " +
+                "${optimizationConfig.gaussianCapacity / 1000}k SH3"
+        } else
             // Speed mode first: the one-line label truncates at the end.
             "3DGS ${optimizationConfig.speedMode.uppercase()} " +
                 "${optimizationConfig.iterations}it " +
@@ -2199,8 +2244,8 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         runOnUiThread {
             progress.max = total
             progress.progress = iteration
-            status.text = "3DGS optimization: $iteration/$total | loss %.6f | %.1f s".format(
-                loss, elapsedSeconds)
+            val name = if (manifest.optimizationConfig.isInstant) "InstantGS" else "3DGS"
+            status.text = "$name $iteration/$total | L1 %.6f | %.1f s".format(loss, elapsedSeconds)
             placeTrainingLabels()
             // The optimize screenshot shows training in progress: the first
             // report past 90% of the updates, with the trainer's render of
@@ -2464,6 +2509,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             SfmNativeBridge.logListener = null
         }
         viewerExecutor.shutdownNow()
+        NativeBridge.releaseViewer()
         framePreviewExecutor.shutdownNow()
         if (isFinishing) ProjectTelemetry.stop()
         super.onDestroy()

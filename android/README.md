@@ -53,6 +53,13 @@ uv run python scripts/benchmark_android.py --serial <adb serial> `
 targets of the held-out views, `splat.ply`, the logcat stream, telemetry, and
 `common_eval.json` with PSNR, SSIM, and LPIPS.
 
+For [InstantGS](../docs/instantgs.md) use `--config configs/instantgs.json`
+and a separate output directory. Pass `--preserve-other-apps` to leave
+other running apps alone. This preset uses every training view, the
+strict raster cutoff and 999 updates, with preview readback disabled.
+It produces the model, checkpoint, paired PNGs and training report.
+Candidate ledgers and per-step CSV timings belong to the standard trainer.
+
 ## Use the app directly
 
 Launch **Cross 3DGS**, pick a scene, set the number of updates, and tap
@@ -60,11 +67,18 @@ Launch **Cross 3DGS**, pick a scene, set the number of updates, and tap
 the numbered buttons select a held-out camera and the mode button switches
 between the render and its target.
 
-The same settings can be passed as intent extras, for example:
+The app starts with **InstantGS**. Tap the method button to switch to
+**Cross3DGS**. The app keeps
+the regular trainer's view limit and update count separately. InstantGS
+uses all training views. Its files go to `files/out/instantgs/<scene>/`.
+For a headless InstantGS run pass `--es trainer instantgs` and
+`--ez auto_start true`. Set `--ei progress_every 0` to skip live readback.
+
+The regular trainer accepts the following intent extras.
 
 ```powershell
 adb shell am start -n org.unclearness.cross3dgs/.MainActivity `
-    --es scene garden --ei iterations 30000 --ei sh_degree 3 `
+    --es trainer cross3dgs --es scene garden --ei iterations 30000 --ei sh_degree 3 `
     --es density_strategy mcmc --ei gaussian_capacity 1000000 `
     --ef ssim_weight 0.2 --es view_order random --es adam_moments fp32 `
     --ez full_image_ssim true --ef mcmc_clone_offset 0.5 `
@@ -77,8 +91,8 @@ sets the view-sampling seed, `init_seed` the initialization seed (default 42),
 as on the desktop trainer), `backward_candidate` forces a gradient method
 by name instead of the selected one, and `speed_mode` picks `quality`,
 `normal` or `fast` (default; see [../docs/speedup.md](../docs/speedup.md)).
-The capture-to-view app defaults to `fast` as well; see
-[E2E_README.md](E2E_README.md) for its setting.
+The [capture-to-view app](E2E_README.md) also starts with InstantGS.
+Speed modes apply only to Cross3DGS.
 
 ## Outputs
 

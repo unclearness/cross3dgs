@@ -31,7 +31,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from evaluation import evaluate_run  # noqa: E402
+from evaluation import (  # noqa: E402
+    check_instant_images, check_instant_report, check_instant_score, evaluate_run,
+)
 
 PACKAGE = "org.unclearness.cross3dgs"
 ACTIVITY = f"{PACKAGE}/.MainActivity"
@@ -311,6 +313,27 @@ def capture_failure_context(serial: str, output: Path) -> None:
             adb(serial, *command, check=False), encoding="utf-8")
 
 
+def check_standard_schedule(bench: dict, output: Path) -> None:
+    ledger = json.loads(
+        (output / "candidate_ledger.json").read_text(encoding="utf-8"))
+    schedule = bench.get("schedule_ir", {})
+    if not ledger.get("configured_accepted"):
+        raise SystemExit("runtime candidate ledger rejected configured schedule")
+    if ledger.get("configured_candidate_id") != schedule.get(
+            "schedule_candidate_id"):
+        raise SystemExit("bench schedule and candidate ledger disagree")
+    if ledger.get("policy_selected_candidate_id") != schedule.get(
+            "policy_selected_candidate_id"):
+        raise SystemExit("bench policy selection and candidate ledger disagree")
+    expected_selection_source = (
+        "runtime_candidate_ledger+storage_range_lowering"
+        if schedule.get("split_sh_rest_storage") else
+        "runtime_candidate_ledger")
+    if schedule.get("schedule_selection_source") != \
+            expected_selection_source:
+        raise SystemExit("runtime schedule was not selected by candidate ledger")
+
+
 def main() -> None:
     global PACKAGE, ACTIVITY, DEVICE_OUT
     parser = argparse.ArgumentParser()
@@ -386,7 +409,6 @@ def main() -> None:
     args = parser.parse_args()
     PACKAGE = args.package
     ACTIVITY = f"{PACKAGE}/org.unclearness.cross3dgs.MainActivity"
-    DEVICE_OUT = f"files/out/{args.scene}"
     root = Path(__file__).resolve().parents[1]
     config = json.loads(args.config.read_text(encoding="utf-8"))
     extras = dict(config["android_launch"]["extras"])
@@ -411,6 +433,20 @@ def main() -> None:
                 except ValueError:
                     value = raw
         extras[key] = value
+    # Older benchmark presets predate the app's interactive InstantGS default.
+    trainer = extras.setdefault("trainer", "cross3dgs")
+    instant = trainer == "instantgs"
+    if trainer not in ("cross3dgs", "instantgs"):
+        parser.error("Unknown trainer")
+    if instant != (config.get("trainer") == "instantgs"):
+        parser.error("Use --config configs/instantgs.json to select the InstantGS recipe")
+    if instant:
+        unsupported = extras.keys() - {"trainer", "scene", "iterations", "training_view_seed",
+                                      "progress_every", "auto_start", "gaussian_capacity",
+                                      "pair_capacity"}
+        if unsupported:
+            parser.error("Unsupported InstantGS extras: " + ", ".join(sorted(unsupported)))
+    DEVICE_OUT = f"files/out/instantgs/{args.scene}" if instant else f"files/out/{args.scene}"
     if extras.get("scene", "bicycle") != args.scene:
         raise SystemExit(
             f"scene extra {extras.get('scene')!r} contradicts "
@@ -609,10 +645,13 @@ def main() -> None:
             "seconds": seconds, "bytes": byte_count}
 
     timed_pull(f"{DEVICE_OUT}/bench.json", output / "bench.json")
-    timed_pull(f"{DEVICE_OUT}/candidate_ledger.json",
-               output / "candidate_ledger.json")
-    timed_pull(f"{DEVICE_OUT}/step_times_ms.csv",
-               output / "step_times_ms.csv")
+    bench = json.loads((output / "bench.json").read_text(encoding="utf-8"))
+    if instant:
+        check_instant_report(bench, updates=extras["iterations"],
+                             seed=extras.get("training_view_seed", 0))
+    else:
+        timed_pull(f"{DEVICE_OUT}/candidate_ledger.json", output / "candidate_ledger.json")
+        timed_pull(f"{DEVICE_OUT}/step_times_ms.csv", output / "step_times_ms.csv")
     timed_pull(f"{DEVICE_OUT}/splat.ply", output / "splat.ply")
     timed_pull(f"{DEVICE_OUT}/checkpoint.d3gs",
                output / "checkpoint.d3gs")
@@ -623,7 +662,6 @@ def main() -> None:
                        output / kind / name)
     artifact_pull_seconds = time.monotonic() - pull_started
 
-    bench = json.loads((output / "bench.json").read_text(encoding="utf-8"))
     if args.training_view_seed is not None and \
             bench.get("training_view_seed") != args.training_view_seed:
         raise SystemExit(
@@ -631,24 +669,10 @@ def main() -> None:
             f"{bench.get('training_view_seed')!r} but "
             f"{args.training_view_seed} was requested; the installed APK "
             f"either ignores the extra or predates the settable seed")
-    ledger = json.loads(
-        (output / "candidate_ledger.json").read_text(encoding="utf-8"))
-    schedule = bench.get("schedule_ir", {})
-    if not ledger.get("configured_accepted"):
-        raise SystemExit("runtime candidate ledger rejected configured schedule")
-    if ledger.get("configured_candidate_id") != schedule.get(
-            "schedule_candidate_id"):
-        raise SystemExit("bench schedule and candidate ledger disagree")
-    if ledger.get("policy_selected_candidate_id") != schedule.get(
-            "policy_selected_candidate_id"):
-        raise SystemExit("bench policy selection and candidate ledger disagree")
-    expected_selection_source = (
-        "runtime_candidate_ledger+storage_range_lowering"
-        if schedule.get("split_sh_rest_storage") else
-        "runtime_candidate_ledger")
-    if schedule.get("schedule_selection_source") != \
-            expected_selection_source:
-        raise SystemExit("runtime schedule was not selected by candidate ledger")
+    if instant:
+        check_instant_images(output, bench)
+    else:
+        check_standard_schedule(bench, output)
     properties = {
         key: adb(serial, "shell", "getprop", key).strip()
         for key in ("ro.product.model", "ro.product.manufacturer",
@@ -704,7 +728,7 @@ def main() -> None:
         },
         "command": sys.argv,
         "unplugged_run": unplugged_run,
-        "bench_summary": {key: bench.get(key) for key in (
+        "bench_summary": bench if instant else {key: bench.get(key) for key in (
             "completed_iterations", "median_step_ms", "p10_step_ms",
             "p90_step_ms", "total_train_seconds", "evaluation_psnr",
             "evaluation_mean_view_psnr", "evaluation_mean_l1",
@@ -713,8 +737,10 @@ def main() -> None:
     (output / "manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     if args.evaluate:
-        print(json.dumps(evaluate_run(output, f"android_{args.scene}",
-                                      lpips=not args.no_lpips), indent=2))
+        scores = evaluate_run(output, f"android_{args.scene}", lpips=not args.no_lpips)
+        if instant:
+            check_instant_score(bench, scores)
+        print(json.dumps(scores, indent=2))
 
 
 if __name__ == "__main__":

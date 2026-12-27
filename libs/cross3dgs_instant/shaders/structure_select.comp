@@ -1,0 +1,76 @@
+#version 450
+// Structure-aware selection: clone / split / prune / protected flags from the
+// gradient and frequency statistics, plus the optimizer-prune key (the
+// bias-corrected second moment of opacity over (1 - o)^2) and the histogram
+// of its top 11 bits.
+// Requires: STRUCT_GRAD, STRUCT_GRAD_ABS, STRUCT_RATIO_GRAD, STRUCT_SPLIT_RATIO,
+// STRUCT_PRUNE_RATIO, STRUCT_DENSE_EXTENT, STRUCT_IMPORTANCE, PRUNE_MIN_OPACITY,
+// LOG2_BETA2, OPTIMIZER_PRUNE (0 or 1).
+#include "common.glsl"
+#include "storage.glsl"
+#include "codec.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer State { uint v[]; } state;
+LARGE_READ(1, Geom, float, v, geom)
+LARGE_READ(2, Mom, uint, v, mom)
+layout(std430, binding = 3) readonly buffer Stats { uint v[]; } stats;
+layout(std430, binding = 4) readonly buffer Freq { uint v[]; } freq;
+layout(std430, binding = 5) writeonly buffer Aux { uint v[]; } aux;
+layout(std430, binding = 6) writeonly buffer Keys { uint v[]; } keys;
+layout(std430, binding = 7) buffer Histogram { uint v[]; } histogram;
+layout(push_constant) uniform Params {
+    uint iteration;
+    uint moments_zeroed_step;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= state.v[ST_N]) {
+        return;
+    }
+    uint sb = i * STAT_STRIDE;
+    uint gb = i * GEOM_STRIDE;
+    float denom = float(stats.v[sb + 2u]);
+    float g = denom > 0.0 ? uintBitsToFloat(stats.v[sb]) / denom : 0.0;
+    float g_abs = denom > 0.0 ? uintBitsToFloat(stats.v[sb + 1u]) / denom : 0.0;
+    uint meta = stats.v[sb + 3u];
+    bool ever_visible = (meta & 1u) != 0u;
+
+    uint f0 = freq.v[i * FREQ_STRIDE];
+    uint f1 = freq.v[i * FREQ_STRIDE + 1u];
+    float views = float(f0 & 0xffffu);
+    bool valid = views > 0.0;
+    float high_ratio = valid ? float(f0 >> 16u) / views : 0.0;
+    float low_ratio = valid ? float(f1 & 0xffffu) / views : 0.0;
+    bool high_ratio_and_grad =
+            high_ratio > STRUCT_SPLIT_RATIO && abs(g) >= STRUCT_RATIO_GRAD;
+    float max_scale =
+            exp(max(WORD_AT(geom, gb + 4u), max(WORD_AT(geom, gb + 5u), WORD_AT(geom, gb + 6u))));
+    bool small = max_scale <= STRUCT_DENSE_EXTENT;
+    bool important = views > STRUCT_IMPORTANCE;
+    bool clone = important && small &&
+                 (high_ratio_and_grad || abs(g) >= STRUCT_GRAD);
+    bool split = important && !small &&
+                 (high_ratio_and_grad || abs(g_abs) >= STRUCT_GRAD_ABS);
+    bool prune = (valid && low_ratio > STRUCT_PRUNE_RATIO) || !ever_visible;
+    bool protected_parent = high_ratio_and_grad || clone || split;
+    aux.v[i] = (clone ? SEL_CLONE : 0u) | (split ? SEL_SPLIT : 0u) |
+               (prune ? SEL_PRUNE : 0u) |
+               (protected_parent ? SEL_PROTECTED : 0u);
+
+#if OPTIMIZER_PRUNE
+    float root = decodeRoot16(WORD_AT(mom, i * MOM_STRIDE + 3u) >> 16u);
+    uint start = max(meta >> 1u, pc.moments_zeroed_step);
+    uint steps = pc.iteration > start ? pc.iteration - start : 1u;
+    float moment = root * root / (1.0 - exp2(float(steps) * LOG2_BETA2));
+    float opacity = sigmoid(WORD_AT(geom, gb + 3u));
+    float one_minus = 1.0 - opacity;
+    float score = moment / max(one_minus * one_minus, 1e-6);
+    bool eligible = !prune && !protected_parent &&
+                    opacity >= PRUNE_MIN_OPACITY && moment > 0.0;
+    // Order-preserving map of a non-negative float; +inf for ineligible.
+    uint key = eligible ? (floatBitsToUint(score) | 0x80000000u) : 0xff800000u;
+    keys.v[i] = key;
+    atomicAdd(histogram.v[key >> 21u], 1u);
+#endif
+}

@@ -1,4 +1,5 @@
 /.gitattributes -text
+/scripts/build_ios_sfm.sh text eol=lf
 # Unified-diff context lines intentionally contain a single space.
 /libs/cross3dgs_sfm/ports/**/*.patch text eol=lf whitespace=-blank-at-eol
 /libs/cross3dgs_sfm/ports/**/*.diff text eol=lf whitespace=-blank-at-eol

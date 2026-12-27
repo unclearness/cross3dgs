@@ -43,7 +43,14 @@ class MainActivity : Activity(), NativeBridge.Listener {
     private lateinit var iterationsText: EditText
     private lateinit var startButton: Button
     private lateinit var stopButton: Button
+    private lateinit var trainerButton: Button
     private lateinit var backwardButton: Button
+    private var instant = true
+    private var regularUpdates = "1000"
+    private var instantUpdates = "999"
+    private var regularViews = "8"
+    private val outputPath get() =
+        if (instant) "out/instantgs/$selectedScene" else "out/$selectedScene"
     private lateinit var progress: ProgressBar
     private lateinit var resultBar: LinearLayout
     private lateinit var modeButton: Button
@@ -86,9 +93,21 @@ class MainActivity : Activity(), NativeBridge.Listener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Keep direct launches that specify a Cross3DGS option compatible.
+        val standardOptions = listOf(
+            "speed_mode", "backward_candidate", "density_strategy", "probe_mode",
+            "init_checkpoint", "views", "sobol_samples", "ssim_weight", "sh_degree",
+            "view_order", "adam_moments", "full_image_ssim", "mcmc_clone_offset",
+            "mcmc_gradient_sampling", "force_atomic_free_exact", "init_seed",
+            "perf_flags", "tile_bin_capacity",
+        )
+        val trainer = intent.getStringExtra("trainer")
+            ?: if (standardOptions.any(intent::hasExtra)) "cross3dgs" else "instantgs"
+        require(trainer == "cross3dgs" || trainer == "instantgs") { "Unknown trainer" }
+        instant = trainer == "instantgs"
         buildUi()
-        val requestedIterations =
-            intent.getIntExtra("iterations", 1000).coerceAtLeast(1)
+        val requestedIterations = intent.getIntExtra("iterations", if (instant) 999 else 1000)
+            .coerceAtLeast(1)
         val autoStart = intent.getBooleanExtra("auto_start", false)
         backwardSamples = intent.getIntExtra("sobol_samples", 0)
             .takeIf { it == 0 || it == 1 || it == 2 || it == 4 || it == 8 }
@@ -139,15 +158,15 @@ class MainActivity : Activity(), NativeBridge.Listener {
         // Before the first layout pass, or the Spinner's spurious initial
         // onItemSelected(position=0) resets selectedScene to bicycle.
         sceneSpinner.setSelection(scenes.indexOf(selectedScene))
-        // Headless runs default to all installed views (pre-view-limit
-        // behavior, keeps scripts/benchmark_android.py results comparable);
-        // interactive runs default to the fast 8-view demo.
+        // Cross3DGS uses all views for headless runs and an eight-view
+        // preview interactively. InstantGS always uses the full training set.
         val requestedViews = intent
             .getIntExtra("views", if (autoStart) 0 else 8)
             .coerceAtLeast(0)
-        viewsText.setText(requestedViews.toString())
-        updateBackwardButton()
-        iterationsText.setText(requestedIterations.toString())
+        regularViews = requestedViews.toString()
+        if (instant) instantUpdates = requestedIterations.toString()
+        else regularUpdates = requestedIterations.toString()
+        showTrainer()
         NativeBridge.setListener(this)
         thread {
             runCatching {
@@ -184,6 +203,17 @@ class MainActivity : Activity(), NativeBridge.Listener {
         }
     }
 
+    private fun showTrainer() {
+        trainerButton.text = if (instant) "InstantGS" else "Cross3DGS"
+        trainerButton.contentDescription = "Change trainer, currently " + trainerButton.text
+        iterationsText.setText(if (instant) instantUpdates else regularUpdates)
+        viewsText.setText(if (instant) "0" else regularViews)
+        viewsText.isEnabled = !instant
+        backwardButton.isEnabled = !instant
+        updateBackwardButton()
+        applyScene()
+    }
+
     /** Points the UI at [selectedScene] and re-derives per-scene state. */
     private fun applyScene() {
         val data = dataRoot ?: return
@@ -200,10 +230,10 @@ class MainActivity : Activity(), NativeBridge.Listener {
         } else {
             startButton.isEnabled = !NativeBridge.isRunning()
             statusText.text =
-                "Ready: $selectedScene, $trainCount train views " +
-                    "(Views: 8-$trainCount, 0=all)"
+                if (instant) "InstantGS · $selectedScene · all $trainCount training views"
+                else "Ready: $selectedScene, $trainCount train views (Views: 8-$trainCount, 0=all)"
         }
-        lastPlyFile = File(filesDir, "out/$selectedScene/splat.ply")
+        lastPlyFile = File(filesDir, "$outputPath/splat.ply")
             .takeIf { it.isFile }
         updateOutputPanel()
     }
@@ -220,7 +250,7 @@ class MainActivity : Activity(), NativeBridge.Listener {
         } else {
             outputText.visibility = View.VISIBLE
             outputText.text =
-                "Output: files/out/$selectedScene/ " +
+                "Output: files/$outputPath/ " +
                     "(splat.ply, bench.json, render/, target/)\n" +
                     "Full path: ${ply.parentFile?.absolutePath}"
         }
@@ -450,7 +480,25 @@ class MainActivity : Activity(), NativeBridge.Listener {
         root.addView(statusText)
         root.addView(sceneRow)
         root.addView(controls)
-        root.addView(backwardButton)
+        trainerButton = Button(this).apply {
+            isAllCaps = false
+            setOnClickListener {
+                if (instant) {
+                    instantUpdates = iterationsText.text.toString()
+                } else {
+                    regularUpdates = iterationsText.text.toString()
+                    regularViews = viewsText.text.toString()
+                }
+                instant = !instant
+                showTrainer()
+            }
+        }
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(trainerButton)
+            addView(backwardButton, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        })
         root.addView(progress)
         root.addView(
             surface,
@@ -491,37 +539,42 @@ class MainActivity : Activity(), NativeBridge.Listener {
         }
         val viewLimit = (viewsText.text.toString().toIntOrNull() ?: 0)
             .coerceAtLeast(0)
-        val output = File(filesDir, "out/$selectedScene")
+        val output = File(filesDir, outputPath)
         logLines.clear()
         logText.text = ""
         progress.max = iterations
         progress.progress = 0
         resultButtons.forEach { it.isEnabled = false }
         modeButton.isEnabled = false
-        if (!NativeBridge.setTrainingViewSeed(trainingViewSeed)) {
-            Toast.makeText(
-                this, "Failed to set training view seed", Toast.LENGTH_SHORT)
-                .show()
-            return
-        }
-        if (!NativeBridge.setInitSeed(initSeed) ||
-            !NativeBridge.setPerfFlags(perfFlags) ||
-            !NativeBridge.setSpeedMode(speedMode) ||
-            !NativeBridge.setTileBinCapacity(tileBinCapacity)) {
-            Toast.makeText(
-                this, "Failed to set seed or pair capacity", Toast.LENGTH_SHORT)
-                .show()
-            return
-        }
-        if (!NativeBridge.startTraining(
+        val started = if (instant) {
+            NativeBridge.startInstantTraining(
+                scene.absolutePath, output.absolutePath, "images_4", "sparse/0",
+                iterations, gaussianCapacity.takeIf { it > 0 } ?: 2_600_000,
+                intent.getIntExtra("pair_capacity", 8_388_608),
+                intent.getIntExtra("training_view_seed", 0),
+                intent.getIntExtra("progress_every", 25).coerceAtLeast(0),
+                panels = false,
+            )
+        } else {
+            if (!NativeBridge.setTrainingViewSeed(trainingViewSeed) ||
+                !NativeBridge.setInitSeed(initSeed) ||
+                !NativeBridge.setPerfFlags(perfFlags) ||
+                !NativeBridge.setSpeedMode(speedMode) ||
+                !NativeBridge.setTileBinCapacity(tileBinCapacity)) {
+                Toast.makeText(
+                    this, "Invalid training settings or busy", Toast.LENGTH_SHORT).show()
+                return
+            }
+            NativeBridge.startTraining(
                 scene.absolutePath, output.absolutePath,
                 "images_4", "sparse/0", iterations,
                 viewLimit, progressEvery,
                 backwardSamples, ssimWeight, initCheckpoint, shDegree,
                 densityStrategy, gaussianCapacity, viewOrder, adamMoments,
                 fullImageSsim, mcmcCloneOffset, mcmcGradientSampling,
-                forceAtomicFreeExact,
-                backwardCandidate)) {
+                forceAtomicFreeExact, backwardCandidate)
+        }
+        if (!started) {
             Toast.makeText(
                 this, "Training is already running", Toast.LENGTH_SHORT).show()
             return
@@ -530,6 +583,7 @@ class MainActivity : Activity(), NativeBridge.Listener {
         stopButton.isEnabled = true
         iterationsText.isEnabled = false
         viewsText.isEnabled = false
+        trainerButton.isEnabled = false
         backwardButton.isEnabled = false
         sceneSpinner.isEnabled = false
         exportButton.isEnabled = false
@@ -614,13 +668,13 @@ class MainActivity : Activity(), NativeBridge.Listener {
             this.text =
                 """
                 The trained model is a standard 3DGS PLY:
-                files/out/$scene/splat.ply
+                files/$outputPath/splat.ply
                 (app-private; use Export/Share to take it out)
 
                 View on a PC (recommended)
                 1. Pull the file (bash, not PowerShell):
                    adb exec-out run-as org.unclearness.cross3dgs \
-                     cat files/out/$scene/splat.ply > splat.ply
+                     cat files/$outputPath/splat.ply > splat.ply
                 2. Open https://superspl.at/editor in a browser
                    and drag splat.ply in.
 
@@ -645,7 +699,9 @@ class MainActivity : Activity(), NativeBridge.Listener {
     }
 
     private fun updateBackwardButton() {
-        backwardButton.text = if (backwardSamples == 0) {
+        backwardButton.text = if (instant) {
+            "Strict raster · SH3"
+        } else if (backwardSamples == 0) {
             "Backward: exact"
         } else {
             "Backward: Sobol gather K=$backwardSamples"
@@ -712,8 +768,9 @@ class MainActivity : Activity(), NativeBridge.Listener {
             stopButton.isEnabled = false
             startButton.isEnabled = true
             iterationsText.isEnabled = true
-            viewsText.isEnabled = true
-            backwardButton.isEnabled = true
+            trainerButton.isEnabled = true
+            viewsText.isEnabled = !instant
+            backwardButton.isEnabled = !instant
             sceneSpinner.isEnabled = true
             statusText.text = message
             appendLog(message)

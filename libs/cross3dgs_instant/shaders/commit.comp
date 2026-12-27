@@ -1,0 +1,15 @@
+#version 450
+// Makes the output count of a density event the live Gaussian count.
+#include "common.glsl"
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer State { uint v[]; } state;
+layout(push_constant) uniform Params { uint reset_probes; } pc;
+
+void main() {
+    uint n = state.v[ST_NEW_N];
+    state.v[ST_N] = n;
+    state.v[ST_PEAK_N] = max(state.v[ST_PEAK_N], n);
+    if (pc.reset_probes != 0u) {
+        state.v[ST_PROBE_USED] = n;
+    }
+}

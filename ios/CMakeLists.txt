@@ -30,6 +30,8 @@ set(CROSS_3DGS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(CROSS_3DGS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(CROSS_3DGS_BUILD_VIEWER OFF CACHE BOOL "" FORCE)
 
+option(CROSS_3DGS_IOS_INSTANTGS "Include InstantGS in the training and capture apps" ON)
+
 get_filename_component(CROSS_3DGS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 add_subdirectory("${CROSS_3DGS_ROOT}" cross3dgs_root)
 
@@ -82,6 +84,11 @@ target_link_libraries(cross3dgs_ios PRIVATE
     "-framework CoreFoundation"
     "-framework Foundation"
     "-framework UIKit")
+
+# The shader sources ship in the static library on every platform.
+if(CROSS_3DGS_IOS_INSTANTGS)
+    target_link_libraries(cross3dgs_ios PRIVATE cross3dgs_instant_cli)
+endif()
 
 # Bundled dataset: the app reads the scene directly from the bundle (no
 # first-launch extraction, unlike Android's AssetInstaller).
@@ -145,6 +152,12 @@ if(CROSS_3DGS_IOS_SFM_LIBRARY)
         message(FATAL_ERROR "CROSS_3DGS_IOS_SFM_LIBRARY not found: ${CROSS_3DGS_IOS_SFM_LIBRARY}")
     endif()
     set(_e2e_dir "${CMAKE_CURRENT_SOURCE_DIR}/e2e/app")
+    add_custom_target(verify_ios_sfm
+        COMMAND "${CMAKE_COMMAND}" -DSFM_PLATFORM=ios
+            "-DSFM_LIBRARY=${CROSS_3DGS_IOS_SFM_LIBRARY}"
+            -P "${CROSS_3DGS_ROOT}/scripts/sfm_artifact.cmake"
+        COMMENT "Checking the iOS SfM archive against the current sources"
+        VERBATIM)
     add_executable(cross3dgs_e2e_ios MACOSX_BUNDLE
         "${_e2e_dir}/main.mm"
         "${_e2e_dir}/E2eViewController.mm"
@@ -155,6 +168,7 @@ if(CROSS_3DGS_IOS_SFM_LIBRARY)
         "${_e2e_dir}/E2eEngine.cpp"
         "${_e2e_dir}/E2ePipeline.cpp"
         "${CROSS_3DGS_ROOT}/android/app/src/main/cpp/device_caps.cpp")
+    add_dependencies(cross3dgs_e2e_ios verify_ios_sfm)
     target_include_directories(cross3dgs_e2e_ios PRIVATE
         "${_e2e_dir}"
         "${CROSS_3DGS_ROOT}/libs/cross3dgs_sfm/include")
@@ -184,6 +198,10 @@ if(CROSS_3DGS_IOS_SFM_LIBRARY)
         "-framework CoreFoundation"
         "-framework Foundation"
         "-framework UIKit")
+    if(CROSS_3DGS_IOS_INSTANTGS)
+        target_link_libraries(cross3dgs_e2e_ios PRIVATE cross3dgs_instant)
+        target_compile_definitions(cross3dgs_e2e_ios PRIVATE CROSS_3DGS_WITH_INSTANTGS=1)
+    endif()
     set_target_properties(cross3dgs_e2e_ios PROPERTIES
         OUTPUT_NAME "cross3dgs_e2e"
         MACOSX_BUNDLE_INFO_PLIST "${_e2e_dir}/Info.plist.in"

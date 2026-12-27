@@ -26,6 +26,8 @@ struct RgbaImage {
 };
 
 struct TrainingRequest {
+    bool instantgs = false;
+    uint32_t pair_capacity = 16'777'216;
     std::string scene_dir;
     std::string output_dir;
     std::string image_dir = "training/images";
@@ -84,7 +86,7 @@ public:
                        // Where to write the gravity-aligned PLY; empty, or a
                        // run without usable gravity priors, writes nothing.
                        const std::string& gravity_up_ply_path,
-                       uint32_t sh_degree);
+                       uint32_t sh_degree, bool instantgs = false);
     // Pitch range of the prepared viewer (radians, contains 0); the view
     // clamps its accumulated vertical drag to it.
     void orbitPitchRange(float* min_pitch, float* max_pitch) const;
@@ -92,10 +94,13 @@ public:
     bool renderOrbit(float yaw, float pitch, float zoom, float pan_x,
                      float pan_y, uint32_t width, uint32_t height);
 
+    // Drop GPU resources while the platform Vulkan loader is still live.
+    void releaseViewer();
     std::string deviceCapsJson();
 
 private:
     Engine() = default;
+    ~Engine();
 };
 
 }  // namespace cross3dgs_ios

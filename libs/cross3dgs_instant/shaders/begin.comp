@@ -1,0 +1,30 @@
+#version 450
+// Resets the per-draw counters and publishes the Gaussian-count dependent
+// dispatch sizes, so that the host never needs to know the live count.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer State { uint v[]; } state;
+layout(std430, binding = 1) writeonly buffer Indirect { uint v[]; } indirect;
+layout(std430, binding = 2) writeonly buffer Ranges { uvec2 q[]; } ranges;
+layout(push_constant) uniform Params { uint tiles; } pc;
+
+void main() {
+    // Empty tiles have no range writer. Clear them in the existing draw
+    // setup dispatch rather than issuing a separate transfer and barrier.
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.tiles) ranges.q[i] = uvec2(0u);
+    if (i != 0u) return;
+    uint n = state.v[ST_N];
+    // An update fused with this projection must check the previous draw.
+    state.v[ST_PREV_PAIRS] = state.v[ST_PAIRS];
+    state.v[ST_PAIRS] = 0u;
+    state.v[ST_LARGE] = 0u;
+    for (uint view = 0u; view < 8u; view++) {
+        state.v[ST_VISIBLE + view] = 0u;
+    }
+    state.v[ST_PEAK_N] = max(state.v[ST_PEAK_N], n);
+    uint groups = (n + 63u) / 64u;
+    indirect.v[4u * IND_GAUSSIANS + 0u] = groups;
+    indirect.v[4u * IND_GAUSSIANS + 1u] = 1u;
+    indirect.v[4u * IND_GAUSSIANS + 2u] = 1u;
+}

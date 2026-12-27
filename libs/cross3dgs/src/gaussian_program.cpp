@@ -91,7 +91,14 @@ void GaussianForwardProgram::uploadState(const GaussianStateCpu& state) {
                         state.rotations.size() * sizeof(glm::vec4));
     impl.program.upload(impl.sh_dc, state.sh_dc.data(),
                         state.sh_dc.size() * sizeof(glm::vec4));
-    if (impl.split_sh_rest_storage) {
+    if (impl.viewer_sh_rows) {
+        for (size_t first = 0; first < state.size(); first += impl.viewer_sh_rows) {
+            const auto& page = impl.viewer_sh_pages[first / impl.viewer_sh_rows];
+            const size_t rows = std::min(impl.viewer_sh_rows, state.size() - first);
+            impl.program.upload(page, state.sh_rest.data() + first * 12,
+                                rows * 12 * sizeof(glm::vec4));
+        }
+    } else if (impl.split_sh_rest_storage) {
         const auto shards=SplitShRest(state.sh_rest,state.size());
         impl.program.upload(impl.sh_rest,shards.first.data(),
                             shards.first.size()*sizeof(glm::vec4));
@@ -479,7 +486,16 @@ GaussianStateCpu GaussianForwardProgram::downloadState() {
     copy(impl.scales_opacity, state.scales_opacity);
     copy(impl.rotations, state.rotations);
     copy(impl.sh_dc, state.sh_dc);
-    {
+    if (impl.viewer_sh_rows) {
+        state.sh_rest.resize(state.size() * 12);
+        for (size_t first = 0; first < state.size(); first += impl.viewer_sh_rows) {
+            const auto& page = impl.viewer_sh_pages[first / impl.viewer_sh_rows];
+            const auto bytes = impl.program.download(page);
+            const size_t rows = std::min(impl.viewer_sh_rows, state.size() - first);
+            std::memcpy(state.sh_rest.data() + first * 12, bytes.data(),
+                        rows * 12 * sizeof(glm::vec4));
+        }
+    } else {
         const auto bytes = impl.program.download(impl.sh_rest);
         if (impl.split_sh_rest_storage) {
             const auto second=impl.program.download(impl.sh_rest_b);

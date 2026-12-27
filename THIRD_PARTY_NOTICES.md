@@ -4,7 +4,7 @@ These components keep their own licenses whether Cross3DGS is used under the
 AGPL or under a commercial license. The full texts of the licenses that
 apply to code in this repository are in [LICENSES/](LICENSES/): the Apache
 License 2.0 in [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt) (VkSplat,
-Brush) and the MIT notices named below.
+Brush, InstantGS) and the MIT notices named below.
 
 The COLMAP world-normalization and sparse-point KNN initialization in
 `libs/cross3dgs/src/dataset.cpp` and `src/gaussian_state.cpp` are adapted
@@ -22,6 +22,15 @@ made to them, like the rest of VkSplat, are under the Apache License 2.0.
 The tiled 8x8 raster backward (`tiled_8x8`) in
 `libs/cross3dgs/src/gaussian/shaders_raster_backward.cpp` is derived from
 VkSplat's backward at the same revision, under the Apache License 2.0.
+
+The multi-view trainer in `libs/cross3dgs_instant/` and `tools/instant_cli/` is
+a Vulkan compute port of InstantGS (https://github.com/jonggul2/InstantGS),
+revision `e2a14b9df502f1dc5222d28f2b1e26707de389a2`, licensed under the Apache
+License 2.0. Its training recipe, density control, tile walk, loss, and
+structure-tensor map follow that code. The GPU kernels and the parameter and
+optimizer-state storage were rewritten for Vulkan. Its
+radix-sort kernels (`shaders/sort_*.comp`) are adapted from the VkSplat
+radix-sort shaders named above and carry the same MIT notice.
 
 The patches under `patches/` modify Brush (Apache License 2.0) and VkSplat
 (Apache License 2.0) for the baseline runs; the code they touch keeps those

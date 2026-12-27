@@ -1,0 +1,95 @@
+#version 450
+// Writes the (tile | depth, splat) pairs of the splats that cover many
+// tiles: one workgroup per queued splat, one thread per tile slice, so that a
+// wall-sized splat does not stall the projection kernel.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+#include "subgroup.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Large { uint v[]; } large;
+layout(std430, binding = 1) writeonly buffer Keys { uint v[]; } keys;
+layout(std430, binding = 2) writeonly buffer Vals { uint v[]; } vals;
+#include "frame.glsl"
+#include "tilewalk.glsl"
+
+// Use four adjacent lanes per slice. This spreads tall and wide
+// footprints over the workgroup without changing their emission order.
+shared uint s_counts[64u / WAVE_WIDTH];
+
+void main() {
+    uint lid = gl_SubgroupID * WAVE_WIDTH + gl_SubgroupInvocationID;
+    uint b = gl_WorkGroupID.x * LARGE_STRIDE;
+    uint value = large.v[b + 0u];
+    uint offset = large.v[b + 1u];
+    uint count = large.v[b + 2u];
+    uint depth_key = large.v[b + 3u];
+    uint tile_base = large.v[b + 4u] * pc.tiles_x * pc.tiles_y;
+    vec4 con_o = vec4(uintBitsToFloat(large.v[b + 5u]),
+                      uintBitsToFloat(large.v[b + 6u]),
+                      uintBitsToFloat(large.v[b + 7u]), 0.0);
+    vec2 p = vec2(uintBitsToFloat(large.v[b + 8u]),
+                  uintBitsToFloat(large.v[b + 9u]));
+    TileWalk g;
+    g.valid = true;
+    g.disc = uintBitsToFloat(large.v[b + 10u]);
+    g.t = uintBitsToFloat(large.v[b + 11u]);
+    g.inv_a_v = uintBitsToFloat(large.v[b + 12u]);
+    g.lo = vec2(uintBitsToFloat(large.v[b + 13u]),
+                uintBitsToFloat(large.v[b + 14u]));
+    g.hi = vec2(uintBitsToFloat(large.v[b + 15u]),
+                uintBitsToFloat(large.v[b + 16u]));
+    g.u_at_v_lo = uintBitsToFloat(large.v[b + 17u]);
+    g.u_at_v_hi = uintBitsToFloat(large.v[b + 18u]);
+    g.cut_lo = ivec2(int(large.v[b + 19u]), int(large.v[b + 20u]));
+    g.cut_hi = ivec2(int(large.v[b + 21u]), int(large.v[b + 22u]));
+    g.rect_lo = g.cut_lo;
+    g.rect_hi = g.cut_hi;
+    g.along_y = large.v[b + 23u] != 0u;
+
+    const uint stride = 4u;
+    const int slices = 64 / int(stride);
+    uint column = lid % stride;
+    uint prefix = 0u;
+    for (int base = g.cut_lo.x; base < g.cut_hi.x; base += slices) {
+        int u = base + int(lid / stride);
+        ivec2 tiles = u < g.cut_hi.x ? cutSliceTiles(g, con_o, p, u)
+                                     : ivec2(0);
+        // Charge the whole interval to the last lane. The exclusive
+        // prefix then gives the same start to all four lanes.
+        uint n = column == stride - 1u ? uint(max(0, tiles.y - tiles.x)) : 0u;
+        uint prior = subgroupExclusiveAdd(n);
+#ifdef WIDE_SUBGROUP
+        uint at = prefix + prior + column;
+        prefix += subgroupAdd(n);
+#else
+        uint total = subgroupAdd(n);
+        if (subgroupElect()) s_counts[gl_SubgroupID] = total;
+        barrier();
+
+        // Keep the same order as the serial tile walk in project.comp.
+        uint at = prefix + prior + column;
+        for (uint wave = 0u; wave < 64u / WAVE_WIDTH; ++wave) {
+            if (wave < gl_SubgroupID) at += s_counts[wave];
+            prefix += s_counts[wave];
+        }
+        // All lanes must finish reading the counts before the next batch.
+        barrier();
+#endif
+
+        for (int v = tiles.x + int(column); v < tiles.y && at < count;
+             v += int(stride), at += stride) {
+            uint tile = g.along_y ? uint(u) * pc.tiles_x + uint(v)
+                                  : uint(v) * pc.tiles_x + uint(u);
+            keys.v[offset + at] =
+                    ((tile_base + tile) << pc.depth_bits) | depth_key;
+            vals.v[offset + at] = value;
+        }
+    }
+    // The reserved range is always filled: a shortfall becomes sentinels
+    // that sort to the end.
+    for (uint k = prefix + lid; k < count; k += 64u) {
+        keys.v[offset + k] = 0xffffffffu;
+        vals.v[offset + k] = 0u;
+    }
+}

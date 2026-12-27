@@ -32,7 +32,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from evaluation import evaluate_run  # noqa: E402
+from evaluation import (  # noqa: E402
+    check_instant_images, check_instant_report, check_instant_score, evaluate_run,
+)
 
 
 def devicectl(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -131,7 +133,10 @@ def main() -> None:
 
     root = Path(__file__).resolve().parents[1]
     config = json.loads(args.config.read_text(encoding="utf-8"))
-    bundle_id = args.bundle_id or config["ios_launch"]["bundle_id"]
+    launch_config = config["ios_launch"]
+    legacy = launch_config["arguments"][:1] == ["--ios-instantgs"]
+    instant = legacy or config.get("trainer") == "instantgs"
+    bundle_id = args.bundle_id or launch_config["bundle_id"]
     device = args.device
     output = args.output
     output.mkdir(parents=True, exist_ok=True)
@@ -150,24 +155,32 @@ def main() -> None:
     arguments: list[str] = []
     deviations: dict[str, object] = {}
     if not args.caps_only:
-        arguments = list(config["ios_launch"]["arguments"])
+        arguments = list(launch_config["arguments"])
         if args.iterations is not None:
             arguments = override_argument(
-                arguments, "--train-iterations", str(args.iterations))
+                arguments, "--iterations" if legacy else "--train-iterations",
+                str(args.iterations))
             deviations["train_iterations"] = args.iterations
         if args.gaussian_capacity is not None:
             arguments = override_argument(
-                arguments, "--gaussian-capacity", str(args.gaussian_capacity))
+                arguments, "--capacity" if legacy else "--gaussian-capacity",
+                str(args.gaussian_capacity))
             deviations["gaussian_capacity"] = args.gaussian_capacity
         if args.extra_arg:
             arguments += args.extra_arg
             deviations["extra_args"] = args.extra_arg
+    if instant and args.evaluate and {"--no_images", "--no-images"}.intersection(arguments):
+        parser.error("--evaluate requires saved InstantGS images")
+    use_train = ((legacy and "--eval" not in arguments) or
+                 bool({"--render_train", "--render-train"}.intersection(arguments)))
+    split = "train" if use_train else "test"
 
     started_utc = datetime.now(timezone.utc).isoformat()
     started = time.monotonic()
     launch = devicectl(
         "device", "process", "launch", "--terminate-existing",
-        "--device", device, bundle_id, *arguments, check=False)
+        # App options must not be parsed as devicectl options (e.g. -t).
+        "--device", device, bundle_id, "--", *arguments, check=False)
     if launch.returncode != 0:
         raise SystemExit(f"devicectl launch failed:\n{launch.stderr}")
     emit(launch.stdout.strip())
@@ -200,24 +213,36 @@ def main() -> None:
         "Documents/telemetry.csv": output / "device_telemetry.csv",
         "Documents/run_status.json": output / "run_status.json",
     }
-    if not args.caps_only:
+    # A failed launch can leave the previous device results in place.
+    # Pull diagnostics regardless, but never read training output after a
+    # failed run or a caps-only launch.
+    exit_code = status.get("exit_code") if status else None
+    succeeded = not args.caps_only and exit_code == 0
+    if succeeded:
         # Derive the on-device artifact locations from the launch arguments
         # (later duplicates win, matching train_cli's parser), so output-path
         # overrides via --extra-arg are pulled from the right place instead
         # of a stale default directory.
-        def argument_value(flag: str) -> str | None:
+        def argument_value(*flags: str) -> str | None:
             value = None
             for index, token in enumerate(arguments[:-1]):
-                if token == flag:
+                if token in flags:
                     value = arguments[index + 1]
             return value
 
-        def container_path(value: str) -> str | None:
+        def container_path(value: str | None) -> str | None:
             prefix = "@DOCUMENTS@/"
             if value and value.startswith(prefix):
                 return "Documents/" + value[len(prefix):]
             return None
 
+        if legacy:
+            source = container_path(argument_value("-m", "--model_path", "--model-path"))
+            if source:
+                pull_specs[f"{source}/results.json"] = output / "results.json"
+                if not {"--no_images", "--no-images"}.intersection(arguments):
+                    pull_specs[f"{source}/{split}/renders"] = output / "render"
+                    pull_specs[f"{source}/{split}/gt"] = output / "target"
         for flag, name in (("--benchmark-json", "bench.json"),
                            ("--candidate-ledger-json",
                             "candidate_ledger.json"),
@@ -239,10 +264,16 @@ def main() -> None:
                                    check=False)
         emit(f"pull {source}: {'ok' if pulled[source] else 'MISSING'}")
 
-    exit_code = status.get("exit_code") if status else None
+    # A reused host directory may also contain metrics from a previous
+    # attempt. Include only this run's successful downloads in the manifest.
+    received = {dest for src, dest in pull_specs.items() if pulled[src]}
     bench_summary = None
     bench_path = output / "bench.json"
-    if bench_path.is_file():
+    if instant and succeeded:
+        report = output / "results.json" if legacy else bench_path
+        if report in received and report.is_file():
+            bench_summary = json.loads(report.read_text(encoding="utf-8"))
+    elif succeeded and bench_path in received and bench_path.is_file():
         bench = json.loads(bench_path.read_text(encoding="utf-8"))
         bench_summary = {key: bench.get(key) for key in (
             "completed_iterations", "median_step_ms", "p10_step_ms",
@@ -255,9 +286,12 @@ def main() -> None:
     (output / "device_info.txt").write_text(
         device_info.stdout + device_info.stderr, encoding="utf-8")
 
-    artifacts = [path for path in output.rglob("*")
-                 if path.is_file() and path.name != "manifest.json"
-                 and ".poll" not in path.parts]
+    artifacts = {host_console_path, output / "device_info.txt"}
+    for dest in received:
+        if dest.is_dir():
+            artifacts.update(path for path in dest.rglob("*") if path.is_file())
+        elif dest.is_file():
+            artifacts.add(dest)
     manifest = {
         "schema_version": 1,
         "evidence_status": config.get("status"),
@@ -288,11 +322,25 @@ def main() -> None:
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     if bench_summary:
         emit(json.dumps(bench_summary, indent=2))
-    if exit_code not in (0, None):
+    if exit_code != 0 and not (args.caps_only and exit_code is None):
         raise SystemExit(f"training exit_code={exit_code}; see console.log")
+    if instant and succeeded:
+        if legacy:
+            check_instant_report(bench_summary, split=split)
+        else:
+            expected_updates = int(argument_value("--train-iterations") or 999)
+            expected_seed = int(argument_value("--init-seed", "--seed") or 0)
+            check_instant_report(bench_summary, split=split, updates=expected_updates, seed=expected_seed)
     if args.evaluate and not args.caps_only:
-        print(json.dumps(evaluate_run(output, f"ios_{config['name']}",
-                                      lpips=not args.no_lpips), indent=2))
+        if not {output / "render", output / "target"}.issubset(received):
+            raise SystemExit("Missing evaluation images for the current run")
+        if instant:
+            check_instant_images(output, bench_summary, legacy=legacy)
+        scores = evaluate_run(output, f"ios_{config['name']}", lpips=not args.no_lpips,
+                              render_glob="*.png" if legacy else None)
+        if instant:
+            check_instant_score(bench_summary, scores)
+        print(json.dumps(scores, indent=2))
 
 
 if __name__ == "__main__":

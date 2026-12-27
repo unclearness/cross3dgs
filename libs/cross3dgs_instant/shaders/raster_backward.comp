@@ -1,0 +1,139 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// One 16- or 32-lane group per bucket of 128 splats, with eight or
+// four pixels of one column per lane.  The forward pass stored every
+// pixel's transmittance and colour at the bucket boundaries, so all buckets
+// of a tile run in parallel.  Inside a bucket the splats are walked back to
+// front and transmittance is recovered by division.  The twelve per-splat
+// sums over the 128 pixels are reduced with a tree of 13 shuffles that leaves
+// each sum in the lane that adds it to the (view, Gaussian) gradient record.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#ifndef EMULATE_FLOAT_ADD
+#extension GL_EXT_shader_atomic_float : require
+#endif
+#include "common.glsl"
+#include "storage.glsl"
+#ifdef NATIVE_16
+#define BUCKET_LANES 16
+#else
+#define BUCKET_LANES 32
+#endif
+layout(local_size_x = BUCKET_LANES) in;
+layout(std430, binding = 0) readonly buffer Ranges { uint v[]; } ranges;
+layout(std430, binding = 1) readonly buffer Vals { uint v[]; } vals;
+LARGE_READ(2, Splats, uvec4, q, splats)
+layout(std430, binding = 3) readonly buffer PixState { uint v[]; } pix_state;
+layout(std430, binding = 4) readonly buffer DImage { vec4 q[]; } dimage;
+#include "gradient_add.glsl"
+layout(std430, binding = 6) readonly buffer Image { uint v[]; } image;
+CHECKPOINTS_READ(7)
+layout(std430, binding = 8) readonly buffer BucketDir { uint v[]; } bucket_dir;
+#include "frame.glsl"
+
+shared vec4 s_geom[TILE_PIXELS];   // mean.xy, Qa, Qb
+shared vec4 s_color[TILE_PIXELS];  // Qc, opacity exponent, r, g
+shared float s_blue[TILE_PIXELS];
+shared uint s_id[TILE_PIXELS];
+
+const int kRows = TILE_PIXELS / BUCKET_LANES;
+#include "raster_gradients.glsl"
+
+void body(const bool stats, const bool freq) {
+    uint lane = gl_SubgroupInvocationID;
+    uint slot = linearGroup();
+#ifdef LIMITED_GRID
+    if (slot >= uint(bucket_dir.v.length())) return;
+#endif
+    uint entry = bucket_dir.v[slot];
+    if (entry == 0u) {
+        return;
+    }
+    uint tile = entry - 1u;
+    uint begin = ranges.v[2u * tile];
+    uint listed = ranges.v[2u * tile + 1u] - begin;
+    // Index, inside the tile's list, of the first splat of this bucket.
+    uint first = (slot - tile - (begin >> BUCKET_SHIFT)) << BUCKET_SHIFT;
+    uint tiles_per_view = pc.tiles_x * pc.tiles_y;
+    uint view = tile / tiles_per_view;
+    uint tile_in_view = tile - view * tiles_per_view;
+    uint tile_y = tile_in_view / pc.tiles_x;
+    uint tile_x = tile_in_view - tile_y * pc.tiles_x;
+    uint column = tile_x * uint(TILE_W) + (lane & 15u);
+    uint row0 = tile_y * uint(TILE_H) + (lane >> 4u) * uint(kRows);
+
+    // Request the splats before the unrelated pixel and checkpoint reads.
+    // The directory only schedules buckets containing a live contributor.
+    for (uint off = 0u; off < uint(TILE_PIXELS); off += BUCKET_LANES) {
+        uint j = lane + off;
+        if (j >= listed - first) {
+            continue;
+        }
+        uint id = vals.v[begin + first + j];
+        uint sb = id * 2u;
+        uvec4 b = ROW_AT(splats, sb + 1u);
+        s_geom[j] = uintBitsToFloat(ROW_AT(splats, sb));
+        s_color[j] = vec4(uintBitsToFloat(b.xy), unpackHalf2x16(b.z));
+        s_blue[j] = unpackHalf2x16(b.w).x;
+        s_id[j] = id;
+    }
+    float T[kRows];
+    float rec[kRows];
+    uint end[kRows];
+    vec3 dlp[kRows];
+    uint deepest = 0u;
+    for (int p = 0; p < kRows; p++) {
+        uint row = row0 + uint(p);
+        T[p] = 0.0;
+        rec[p] = 0.0;
+        end[p] = 0u;
+        dlp[p] = vec3(0.0);
+        if (column >= pc.width || row >= pc.height) {
+            continue;
+        }
+        uint i = (view * pc.height + row) * pc.width + column;
+        uint last = pix_state.v[2u * i + 1u];
+        if (last <= first) {
+            continue;
+        }
+        dlp[p] = dimage.q[i].xyz;
+        if (last > first + uint(TILE_PIXELS)) {
+            // Splats behind this bucket contribute: start from the state the
+            // forward pass stored at the end of the bucket.
+            uint o = slot * uint(TILE_PIXELS) +
+                     ((lane >> 4u) * uint(kRows) + uint(p)) * uint(TILE_W) +
+                     (lane & 15u);
+            uvec2 ck = LOAD_CHECKPOINT(o);
+            vec2 t_r = unpackHalf2x16(ck.x);
+            vec2 g_b = unpackHalf2x16(ck.y);
+            vec3 final_color = vec3(unpackHalf2x16(image.v[2u * i]),
+                                    unpackHalf2x16(image.v[2u * i + 1u]).x);
+            T[p] = t_r.x;
+            rec[p] = dot(final_color - vec3(t_r.y, g_b), dlp[p]) / t_r.x;
+            end[p] = uint(TILE_PIXELS);
+        } else {
+            T[p] = uintBitsToFloat(pix_state.v[2u * i]);
+            end[p] = last - first;
+        }
+        deepest = max(deepest, end[p]);
+    }
+    uint count = min(min(listed - first, uint(TILE_PIXELS)),
+                     subgroupMax(deepest));
+    barrier();
+
+    reduceBucket(stats, freq, 0u, lane, count, column, row0, true, 1.0,
+                 T, rec, end, dlp);
+}
+
+void main() {
+    // Compile out the extra sums in the tail, and hit testing on all
+    // but the frequency-statistics iterations.
+    if ((pc.flags & FRAME_FREQ) != 0u) {
+        body(true, true);
+    } else if ((pc.flags & FRAME_STATS) != 0u) {
+        body(true, false);
+    } else {
+        body(false, false);
+    }
+}

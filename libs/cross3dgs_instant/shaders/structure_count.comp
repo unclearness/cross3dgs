@@ -1,0 +1,111 @@
+#version 450
+// Output count of every Gaussian at a structure event.  Applies the
+// optimizer-prune cut, evaluates the probe keep rule of split candidates and
+// counts the children that survive.
+// Requires: PRUNE_MIN_OPACITY, PROBE_SPLIT_RATIO, PROBE_LOSS_RATIO,
+// STRUCTURE_OPACITY_SCALE, SPLIT_K_MAX, SPLIT_CHILD_MAX, OPTIMIZER_PRUNE.
+#include "common.glsl"
+#include "storage.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer State { uint v[]; } state;
+LARGE_READ(1, Geom, float, v, geom)
+layout(std430, binding = 2) readonly buffer Freq { uint v[]; } freq;
+layout(std430, binding = 3) buffer Aux { uint v[]; } aux;
+layout(std430, binding = 4) readonly buffer Keys { uint v[]; } keys;
+LARGE_READ(5, ProbeCount, uint, v, probe_count)
+LARGE_READ(6, ProbeLoss, float, v, probe_loss)
+layout(std430, binding = 7) writeonly buffer Counts { uint v[]; } counts;
+layout(push_constant) uniform Params { uint probe_capacity; } pc;
+
+uint probeKeepBits(uint slot) {
+#if PROBES
+    float seen[PROBE_CELLS];
+    float mean_loss[PROBE_CELLS];
+    float high[PROBE_CELLS];
+    float sum = 0.0;
+    float seen_cells = 0.0;
+    for (uint c = 0u; c < PROBE_CELLS; c++) {
+        uint word = WORD_AT(probe_count, slot * PROBE_CELLS + c);
+        seen[c] = float(word & 0xffffu);
+        high[c] = float(word >> 16u);
+        mean_loss[c] = WORD_AT(probe_loss, slot * PROBE_CELLS + c) / max(seen[c], 1.0);
+        if (seen[c] > 0.0) {
+            sum += mean_loss[c];
+            seen_cells += 1.0;
+        }
+    }
+    float mean = sum / max(seen_cells, 1.0);
+    uint bits = 0u;
+    for (uint c = 0u; c < PROBE_CELLS; c++) {
+        bool base_keep = seen[c] > 0.0 &&
+                         high[c] / max(seen[c], 1.0) > PROBE_SPLIT_RATIO;
+        float relative = mean > 1e-12 ? mean_loss[c] / max(mean, 1e-12) : 1.0;
+        if (base_keep && relative >= PROBE_LOSS_RATIO) {
+            bits |= 1u << c;
+        }
+    }
+    return bits;
+#else
+    return (1u << PROBE_CELLS) - 1u;
+#endif
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= state.v[ST_N]) {
+        return;
+    }
+    uint flags = aux.v[i];
+    bool prune = (flags & SEL_PRUNE) != 0u;
+#if OPTIMIZER_PRUNE
+    uint key = keys.v[i];
+    uint cut = state.v[ST_PRUNE_CUT];
+    if (key < cut) {
+        prune = true;
+    } else if (key == cut && state.v[ST_PRUNE_TIES] != 0u) {
+        prune = prune ||
+                atomicAdd(state.v[ST_TIE_COUNTER], 1u) < state.v[ST_PRUNE_TIES];
+    }
+#endif
+    float opacity = sigmoid(WORD_AT(geom, i * GEOM_STRIDE + 3u));
+    bool opaque = !(opacity < PRUNE_MIN_OPACITY);
+    uint self = !prune && opaque ? 1u : 0u;
+    uint count = self;
+    uint out_aux = 0u;
+    if ((flags & SEL_CLONE) != 0u) {
+        // The clone is a copy that only the opacity test can remove.
+        count = self + (opaque ? 1u : 0u);
+    } else if ((flags & SEL_SPLIT) != 0u) {
+        uint f1 = freq.v[i * FREQ_STRIDE + 1u];
+        uint f2 = freq.v[i * FREQ_STRIDE + 2u];
+        uvec3 grid = uvec3(max(f1 >> 16u, 1u), max(f2 & 0xffffu, 1u),
+                           max(f2 >> 16u, 1u));
+        if (any(greaterThan(grid, uvec3(SPLIT_K_MAX)))) {
+            atomicOr(state.v[ST_FLAGS], FLAG_SPLIT_CLAMPED);
+            grid = min(grid, uvec3(SPLIT_K_MAX));
+        }
+        uint slot = min(freq.v[i * FREQ_STRIDE + 3u], pc.probe_capacity - 1u);
+        uint keep = probeKeepBits(slot);
+        uint kept = 0u;
+        for (uint c = 0u; c < PROBE_CELLS; c++) {
+            if (((keep >> c) & 1u) != 0u) {
+                kept += probeSegment(grid.x, c / 9u) *
+                        probeSegment(grid.y, (c / 3u) % 3u) *
+                        probeSegment(grid.z, c % 3u);
+            }
+        }
+        if (kept > SPLIT_CHILD_MAX) {
+            atomicOr(state.v[ST_FLAGS], FLAG_SPLIT_CLAMPED);
+            kept = SPLIT_CHILD_MAX;
+        }
+        if (kept != 0u) {
+            // The parent is replaced by its children.
+            bool child_opaque =
+                    !(opacity * STRUCTURE_OPACITY_SCALE < PRUNE_MIN_OPACITY);
+            count = child_opaque ? kept : 0u;
+            out_aux = AUX_SPLIT | keep;
+        }
+    }
+    aux.v[i] = out_aux;
+    counts.v[i] = count;
+}

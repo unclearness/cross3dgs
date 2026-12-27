@@ -1,0 +1,65 @@
+#version 450
+// Build a per-camera permutation from one draw's tile ranges. Only the
+// scheduling of independent tiles changes. The ordering of splats inside
+// each tile is preserved. Each view has 64 counts and 64 scatter cursors.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+#include "frame.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Ranges { uvec2 q[]; } ranges;
+layout(std430, binding = 1) buffer Hist { uint v[]; } hist;
+#ifdef SCATTER_ORDER
+layout(std430, binding = 2) writeonly buffer Order { uint v[]; } order;
+shared uint offsets[64];
+#endif
+
+// Two bins per power of two, in descending order of list length.
+uint binOf(uint n) {
+    uint exponent = uint(findMSB(n | 1u));
+    uint shift = max(1u, exponent) - 1u;
+    return 63u - (2u * exponent + ((n >> shift) & 1u));
+}
+
+void main() {
+    uint view = gl_WorkGroupID.y;
+    if ((pc.aux0 & (1u << view)) == 0u) return;
+    uint base = 128u * view;
+    uint tiles = pc.tiles_x * pc.tiles_y;
+    uint i = gl_GlobalInvocationID.x;
+#ifdef SCATTER_ORDER
+    if (gl_SubgroupID == 0u && gl_SubgroupInvocationID < 32u) {
+#ifdef NATIVE_16
+        uint j = gl_SubgroupInvocationID * 4u;
+        uint a = hist.v[base + j];
+        uint b = hist.v[base + j + 1u];
+        uint c = hist.v[base + j + 2u];
+        uint d = hist.v[base + j + 3u];
+        uint first = subgroupExclusiveAdd(a + b + c + d);
+        offsets[j] = first;
+        offsets[j + 1u] = first + a;
+        offsets[j + 2u] = first + a + b;
+        offsets[j + 3u] = first + a + b + c;
+#else
+        uint j = gl_SubgroupInvocationID * 2u;
+        uint a = hist.v[base + j];
+        uint b = hist.v[base + j + 1u];
+        uint first = subgroupExclusiveAdd(a + b);
+        offsets[j] = first;
+        offsets[j + 1u] = first + a;
+#endif
+    }
+    barrier();
+#endif
+    if (i >= tiles) return;
+    uvec2 span = ranges.q[view * tiles + i];
+    uint bin = binOf(span.y - span.x);
+#ifdef SCATTER_ORDER
+    uint rank = offsets[bin] + atomicAdd(hist.v[base + 64u + bin], 1u);
+    uint x = i % pc.tiles_x;
+    uint y = i / pc.tiles_x;
+    order.v[pc.view_ids[view] * tiles + rank] = x | (y << 14u);
+#else
+    atomicAdd(hist.v[base + bin], 1u);
+#endif
+}

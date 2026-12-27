@@ -4,14 +4,12 @@ collect bench + per-pass profile (profiling from step 29000).
 usage: run_sweep.py ROOT OUT SCENE CONFIGS [IMAGE_DIR] [SEED] [EXTRA_ARGS] [TAG]
 
 EXTRA_ARGS are appended to every config, e.g. vendor emulation on a desktop
-GPU (see docs/perf_survey_experiment_log.md). SWEEP_BUILD selects the build
-directory (default: build). Note: PC 'fast' here includes --pixel-stride 2,
-unlike the Android 'fast' (perf_flags 7).
+GPU. SWEEP_BUILD selects the build directory (default build). The desktop
+'fast' variant includes --pixel-stride 2. Android's 'fast' variant sets
+perf_flags to 7.
 
-The log's numbers were taken before the speed modes existed. The flags now
-add to the trainer's speed mode (default fast); pass
-`--speed-mode quality` in EXTRA_ARGS for the smallest bundle. 'base' is no
-longer the camera-ready behavior.
+Flags add to the trainer's speed mode. Pass --speed-mode quality in
+EXTRA_ARGS to start with the smallest bundle. See docs/speedup.md.
 """
 import json
 import re

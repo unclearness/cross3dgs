@@ -1,0 +1,46 @@
+{
+  "name": "instantgs",
+  "trainer": "instantgs",
+  "description": "Multi-view training with the strict raster cutoff, 999 optimizer updates and held-out evaluation.",
+  "iterations": 999,
+  "seed": 0,
+  "desktop": {
+    "arguments": [
+      "--trainer", "instantgs",
+      "--dataset-root", "{dataset_root}", "--scene", "{scene}",
+      "--image-dir", "{image_dir}", "--sparse-dir", "sparse/0",
+      "--train-iterations", "{iterations}", "--init-seed", "{seed}",
+      "--strict-raster",
+      "--benchmark-json", "{output}/bench.json",
+      "--evaluation-image-dir", "{output}",
+      "--output-ply", "{output}/model.ply"
+    ]
+  },
+  "android_launch": {
+    "package": "org.unclearness.cross3dgs",
+    "extras": {
+      "trainer": "instantgs",
+      "auto_start": true,
+      "iterations": 999,
+      "training_view_seed": 0,
+      "progress_every": 0,
+      "gaussian_capacity": 2600000,
+      "pair_capacity": 8388608
+    }
+  },
+  "ios_launch": {
+    "bundle_id": "org.unclearness.cross3dgs",
+    "arguments": [
+      "--trainer", "instantgs",
+      "--dataset-root", "@BUNDLE@/data/360_v2", "--scene", "bicycle",
+      "--image-dir", "images_4", "--sparse-dir", "sparse/0",
+      "--train-iterations", "999", "--init-seed", "0",
+      "--gaussian-capacity", "2600000", "--pair-capacity", "8388608",
+      "--stream-train-targets", "--map-images", "--strict-raster",
+      "--benchmark-json", "@DOCUMENTS@/instantgs/bicycle/bench.json",
+      "--evaluation-image-dir", "@DOCUMENTS@/instantgs/bicycle",
+      "--output-ply", "@DOCUMENTS@/instantgs/bicycle/splat.ply",
+      "--output-checkpoint", "@DOCUMENTS@/instantgs/bicycle/checkpoint.d3gs"
+    ]
+  }
+}

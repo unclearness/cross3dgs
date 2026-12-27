@@ -16,6 +16,19 @@ namespace cross3dgs::gpu {
 
 namespace {
 
+std::string Setting(const char* name) {
+#ifdef _MSC_VER
+    char* text = nullptr;
+    size_t size = 0;
+    if (_dupenv_s(&text, &size, name) != 0 || !text) return {};
+    const std::unique_ptr<char, decltype(&std::free)> owned(text, &std::free);
+    return owned.get();
+#else
+    const char* text = std::getenv(name);
+    return text ? text : "";
+#endif
+}
+
 std::string ToLower(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(),
                    [](unsigned char c) {
@@ -45,15 +58,14 @@ std::string DescribeDevices(const std::vector<vk::PhysicalDevice>& devices) {
 // dies with "radix sort subgroup layout exceeds shared memory"), hence the
 // override.
 vk::PhysicalDevice SelectPhysicalDevice(const vkw::InstancePackPtr& instance) {
-    const char* requested = std::getenv("CROSS3DGS_VK_DEVICE");
-    if (requested == nullptr || requested[0] == '\0') {
+    const std::string request = Setting("CROSS3DGS_VK_DEVICE");
+    if (request.empty()) {
         return vkw::GetFirstPhysicalDevice(instance);
     }
     const auto devices = vkw::GetPhysicalDevices(instance);
     if (devices.empty()) {
         throw std::runtime_error("No physical devices");
     }
-    const std::string request(requested);
     size_t selected = devices.size();
     if (std::all_of(request.begin(), request.end(), [](unsigned char c) {
             return std::isdigit(c) != 0;
@@ -93,6 +105,106 @@ vk::PhysicalDevice SelectPhysicalDevice(const vkw::InstancePackPtr& instance) {
     return devices[selected];
 }
 
+#if defined(VK_KHR_cooperative_matrix) && VULKAN_HPP_DISPATCH_LOADER_DYNAMIC
+// These structures must outlive the call to vkCreateDevice. The SPIR-V
+// 1.3 target needs full subgroups for cooperative matrix operations.
+struct MatrixFeatures {
+    vk::PhysicalDeviceCooperativeMatrixFeaturesKHR matrix;
+    vk::PhysicalDeviceShaderFloat16Int8FeaturesKHR arithmetic;
+    vk::PhysicalDeviceVulkanMemoryModelFeaturesKHR memory;
+    vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT full;
+
+    bool enable(vk::PhysicalDevice device, vk::PhysicalDeviceFeatures2& features,
+                std::vector<const char*>& extensions) {
+        vk::PhysicalDeviceFeatures2 query;
+        query.pNext = &matrix;
+        matrix.pNext = &arithmetic;
+        arithmetic.pNext = &memory;
+        memory.pNext = &full;
+        device.getFeatures2(&query);
+
+        vk::PhysicalDeviceCooperativeMatrixPropertiesKHR stages;
+        vk::PhysicalDeviceSubgroupProperties subgroup;
+        vk::PhysicalDeviceProperties2 properties;
+        properties.pNext = &stages;
+        stages.pNext = &subgroup;
+        device.getProperties2(&properties);
+        if (!matrix.cooperativeMatrix || !arithmetic.shaderFloat16 ||
+            !memory.vulkanMemoryModel || !memory.vulkanMemoryModelDeviceScope ||
+            !full.computeFullSubgroups || subgroup.subgroupSize != 32 ||
+            !(stages.cooperativeMatrixSupportedStages &
+              vk::ShaderStageFlagBits::eCompute)) {
+            return false;
+        }
+
+        bool k8 = false, k16 = false;
+        for (const auto& p : device.getCooperativeMatrixPropertiesKHR()) {
+            if (p.scope == vk::ScopeKHR::eSubgroup &&
+                p.AType == vk::ComponentTypeKHR::eFloat16 &&
+                p.BType == vk::ComponentTypeKHR::eFloat16 &&
+                p.CType == vk::ComponentTypeKHR::eFloat32 &&
+                p.ResultType == vk::ComponentTypeKHR::eFloat32 &&
+                !p.saturatingAccumulation && p.MSize == 16 && p.NSize == 8) {
+                k8 |= p.KSize == 8;
+                k16 |= p.KSize == 16;
+            }
+        }
+        if (!k8 || !k16) return false;
+
+        // Request only the queried features that the kernels actually use.
+        matrix.cooperativeMatrixRobustBufferAccess = VK_FALSE;
+        arithmetic.shaderInt8 = VK_FALSE;
+        memory.vulkanMemoryModelAvailabilityVisibilityChains = VK_FALSE;
+        full.subgroupSizeControl = VK_FALSE;
+        full.pNext = const_cast<void*>(features.pNext);
+        features.pNext = &matrix;
+        extensions.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        extensions.push_back(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+        extensions.push_back(VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME);
+        extensions.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+        return true;
+    }
+};
+#endif
+
+// SPIR-V 1.6 permits varying subgroup sizes even without the pipeline
+// flag. The kernels size scratch and ballot masks for the reported width.
+// Pin it where necessary, or let automatic selection fall back to 1.1.
+bool SelectSubgroupSize(VkContext& ctx, bool always_pin, bool streaming) {
+    vk::PhysicalDeviceSubgroupProperties subgroup;
+    vk::PhysicalDeviceSubgroupSizeControlPropertiesEXT control;
+    subgroup.pNext = &control;
+    vk::PhysicalDeviceProperties2 properties;
+    properties.pNext = &subgroup;
+    ctx.physical_device.getProperties2(&properties);
+    // The streaming kernels use 32-lane reductions. Prefer wave32 on
+    // devices that support it even when their default is wave64.
+    const uint32_t width =
+            streaming && control.minSubgroupSize <= 32 && control.maxSubgroupSize >= 32
+                    ? 32u
+                    : subgroup.subgroupSize;
+    if (!always_pin && control.minSubgroupSize == width &&
+        control.maxSubgroupSize == width) {
+        return true;
+    }
+    vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT supported;
+    vk::PhysicalDeviceFeatures2 query;
+    query.pNext = &supported;
+    ctx.physical_device.getFeatures2(&query);
+    if (!supported.subgroupSizeControl ||
+        !(control.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eCompute) ||
+        width < control.minSubgroupSize || width > control.maxSubgroupSize) {
+        return false;
+    }
+    ctx.forced_subgroup_size = width;
+    return true;
+}
+
+bool DebugRequested() {
+    const auto dbg = Setting("CROSS3DGS_VK_DEBUG");
+    return !dbg.empty() && dbg[0] == '1';
+}
+
 }  // namespace
 
 void ThrowCheckFailure(const std::string& msg, const char* file, int line) {
@@ -102,16 +214,57 @@ void ThrowCheckFailure(const std::string& msg, const char* file, int line) {
 }
 
 VkContextPtr CreateContext(bool debug) {
-    const char* dbg = std::getenv("CROSS3DGS_VK_DEBUG");
-    return CreateVkContext(debug || (dbg != nullptr && dbg[0] == '1'));
+    return CreateVkContext(debug || DebugRequested());
 }
 
-VkContextPtr CreateVkContext(bool debug_enable) {
+VkContextPtr CreateStreamingContext() {
+    return CreateVkContext(DebugRequested(), true);
+}
+
+VkContextPtr CreateVkContext(bool debug_enable, bool matrices) {
     auto ctx = std::make_shared<VkContext>();
-    ctx->instance = vkw::CreateInstance("cross3dgs", 1, "cross3dgs", 1,
-                                        debug_enable,
-                                        /*surface_enable=*/false);
-    ctx->physical_device = SelectPhysicalDevice(ctx->instance);
+    std::string api = matrices ? Setting("CROSS3DGS_VK_API") : "";
+    if (api.empty()) api = "auto";
+    if (api != "auto" && api != "1.1" && api != "1.4") {
+        throw std::runtime_error("CROSS3DGS_VK_API must be auto, 1.1 or 1.4");
+    }
+#if defined(VK_VERSION_1_4)
+    vk::PhysicalDeviceVulkan14Features v14;
+    vk::PhysicalDeviceSynchronization2Features sync;
+    vk::PhysicalDeviceMaintenance4Features maintenance;
+    if (matrices && api != "1.1") {
+        ctx->instance = TryCreateVulkan14Instance(debug_enable);
+        if (ctx->instance) {
+            ctx->physical_device = SelectPhysicalDevice(ctx->instance);
+            const auto device = ctx->physical_device;
+            if (device.getProperties().apiVersion >= VK_API_VERSION_1_4) {
+                vk::PhysicalDeviceFeatures2 query;
+                vk::PhysicalDeviceVulkan14Features available;
+                query.pNext = &available;
+                available.pNext = &sync;
+                sync.pNext = &maintenance;
+                device.getFeatures2(&query);
+                v14.pipelineRobustness = available.pipelineRobustness;
+                // Allow SPIR-V 1.6 compilers to emit LocalSizeId.
+                ctx->vulkan14 = sync.synchronization2 && maintenance.maintenance4 &&
+                                available.shaderExpectAssume &&
+                                SelectSubgroupSize(*ctx, false, true);
+            }
+        }
+    }
+#endif
+    if (!ctx->vulkan14) {
+        if (api == "1.4") {
+            throw std::runtime_error(
+                    "CROSS3DGS_VK_API=1.4 requires a Vulkan 1.4 SDK, loader "
+                    "and device with synchronization2, maintenance4, "
+                    "shaderExpectAssume and a fixed compute subgroup size");
+        }
+        ctx->instance.reset();
+        ctx->instance = vkw::CreateInstance("cross3dgs", 1, "cross3dgs", 1,
+                                            debug_enable, false);
+        ctx->physical_device = SelectPhysicalDevice(ctx->instance);
+    }
     // Do NOT require the explicit TRANSFER bit (vkw's default): per the
     // spec, graphics or compute capability implies transfer support, and
     // Adreno omits the bit on its graphics+compute family ("No sufficient
@@ -119,6 +272,8 @@ VkContextPtr CreateVkContext(bool debug_enable) {
     ctx->queue_family_idx = vkw::GetQueueFamilyIdx(
             ctx->physical_device,
             vk::QueueFlagBits::eGraphics | vk::QueueFlagBits::eCompute);
+    ctx->timestamp_valid_bits = ctx->physical_device.getQueueFamilyProperties()
+                                        .at(ctx->queue_family_idx).timestampValidBits;
     // Enable the physical device's full core feature set.  Extension
     // features must also be explicitly chained into device creation:
     // merely advertising VK_EXT_shader_atomic_float is not sufficient.  The
@@ -161,42 +316,69 @@ VkContextPtr CreateVkContext(bool debug_enable) {
             features->pNext = nullptr;
         }
     }
-    // Intel Xe compilers may emit compute shaders at SIMD8/16 while device
-    // properties report subgroupSize 32.  The training kernels specialize on
-    // the reported value (workgroup==subgroup reductions, host-sized radix
-    // scratch), so pin every compute pipeline to the reported size via
-    // VK_EXT_subgroup_size_control.  Gated on the Intel vendor id: NVIDIA,
-    // Mali, and Adreno keep the exact device setup and pipeline path they
-    // had before.
-    constexpr uint32_t kIntelVendorId = 0x8086;
-    vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT subgroup_control_features;
-    if (ctx->physical_device.getProperties().vendorID == kIntelVendorId &&
+#if defined(VK_KHR_cooperative_matrix) && VULKAN_HPP_DISPATCH_LOADER_DYNAMIC
+    // The current reduction is designed for NVIDIA's fragment layout.
+    // InstantGS also checks the actual products before using this path.
+    constexpr uint32_t kNvidiaVendorId = 0x10de;
+    MatrixFeatures matrix_features;
+    if (matrices &&
+        ctx->physical_device.getProperties().vendorID == kNvidiaVendorId &&
+        has_extension(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) &&
+        has_extension(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME) &&
+        has_extension(VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME) &&
         has_extension(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)) {
-        vk::PhysicalDeviceFeatures2 query_features;
-        query_features.pNext = &subgroup_control_features;
-        ctx->physical_device.getFeatures2(&query_features);
-
-        vk::PhysicalDeviceSubgroupProperties subgroup_properties;
-        vk::PhysicalDeviceSubgroupSizeControlPropertiesEXT control_properties;
-        subgroup_properties.pNext = &control_properties;
-        vk::PhysicalDeviceProperties2 query_properties;
-        query_properties.pNext = &subgroup_properties;
-        ctx->physical_device.getProperties2(&query_properties);
-
-        const uint32_t reported = subgroup_properties.subgroupSize;
-        const bool compute_supported =
-                static_cast<bool>(control_properties.requiredSubgroupSizeStages &
-                                  vk::ShaderStageFlagBits::eCompute);
-        if (subgroup_control_features.subgroupSizeControl && compute_supported &&
-            control_properties.minSubgroupSize <= reported &&
-            reported <= control_properties.maxSubgroupSize) {
-            subgroup_control_features.computeFullSubgroups = VK_FALSE;
-            subgroup_control_features.pNext =
-                    const_cast<void*>(features->pNext);
-            features->pNext = &subgroup_control_features;
-            device_extensions.push_back(
-                    VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
-            ctx->forced_subgroup_size = reported;
+        ctx->matrix_16x8 = matrix_features.enable(ctx->physical_device, *features,
+                                                  device_extensions);
+        if (ctx->matrix_16x8 && ctx->forced_subgroup_size) {
+            matrix_features.full.subgroupSizeControl = VK_TRUE;
+        }
+    }
+#else
+    (void)matrices;
+#endif
+#if defined(VK_VERSION_1_4)
+    if (ctx->vulkan14) {
+        // Keep the existing matrix and subgroup-size feature chains intact.
+        ctx->pipeline_robustness = v14.pipelineRobustness;
+        v14.shaderExpectAssume = VK_TRUE;
+        v14.pNext = &sync;
+        maintenance.pNext = const_cast<void*>(features->pNext);
+        features->pNext = &v14;
+    }
+#endif
+    // Keep the original 1.1 Intel Xe workaround. Its compiler can use
+    // SIMD8/16 even on a device reporting a 32-lane subgroup.
+    constexpr uint32_t kIntelVendorId = 0x8086;
+    const bool intel =
+            ctx->physical_device.getProperties().vendorID == kIntelVendorId;
+    if (!ctx->vulkan14 && !ctx->matrix_16x8 && (matrices || intel) &&
+        has_extension(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)) {
+        SelectSubgroupSize(*ctx, intel, matrices);
+    }
+    vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT subgroup_control;
+    if (ctx->forced_subgroup_size && !ctx->matrix_16x8) {
+        subgroup_control.subgroupSizeControl = VK_TRUE;
+        subgroup_control.pNext = const_cast<void*>(features->pNext);
+        features->pNext = &subgroup_control;
+        if (!ctx->vulkan14) {
+            device_extensions.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+        }
+    }
+    // Arithmetic on register pairs needs shaderFloat16, independently
+    // of cooperative matrices or 16-bit storage. Query the feature bit.
+    ctx->float16_arithmetic = ctx->matrix_16x8;
+    vk::PhysicalDeviceShaderFloat16Int8FeaturesKHR arithmetic;
+    if (matrices && !ctx->matrix_16x8 &&
+        has_extension(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)) {
+        vk::PhysicalDeviceFeatures2 query;
+        query.pNext = &arithmetic;
+        ctx->physical_device.getFeatures2(&query);
+        if (arithmetic.shaderFloat16) {
+            ctx->float16_arithmetic = true;
+            arithmetic.shaderInt8 = VK_FALSE;
+            arithmetic.pNext = const_cast<void*>(features->pNext);
+            features->pNext = &arithmetic;
+            device_extensions.push_back(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
         }
     }
     // Windows arms a ~2 s GPU watchdog (TDR) per submission; Intel iGPUs
@@ -204,7 +386,7 @@ VkContextPtr CreateVkContext(bool debug_enable) {
     // MCMC grows the Gaussian count, losing the device mid-run.  Splitting
     // the batch keeps every submission short.  Intel-only: discrete GPUs
     // keep the single-submit path.
-    if (ctx->physical_device.getProperties().vendorID == kIntelVendorId) {
+    if (intel) {
         ctx->split_batch_submits = true;
     }
     ctx->device = vkw::CreateDevice(ctx->queue_family_idx,
