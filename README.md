@@ -21,11 +21,12 @@
 </p>
 
 This is the official implementation of the WACV 2027 workshop paper.
-**Cross3DGS** trains 3D Gaussian Splatting models with C++20 and Vulkan
-compute without a CUDA dependency. The standard trainer and InstantGS
-run on NVIDIA, AMD and Intel GPUs on Windows and Linux, Apple GPUs through
-MoltenVK on macOS and iOS, and Arm Mali and Qualcomm Adreno GPUs on Android.
-Each trainer uses one C++ core and one set of GLSL sources across platforms.
+**Cross3DGS** includes the paper's 3D Gaussian Splatting trainer and
+[our Vulkan implementation of InstantGS](libs/cross3dgs_instant/).
+Each trainer uses the same C++20 core and GLSL shaders across platforms,
+with no CUDA dependency. Both run on NVIDIA, AMD and Intel GPUs on Windows
+and Linux, Apple GPUs through MoltenVK on macOS and iOS, and Arm Mali and
+Qualcomm Adreno GPUs on Android.
 
 The standard trainer selects an **execution schedule** from a
 [catalog of 320 candidates](libs/cross3dgs/src/schedule_ledger.cpp).
@@ -38,10 +39,10 @@ structure from motion, 3DGS training and free-view rendering. The code is
 dual-licensed under the GNU AGPL v3.0 or later and a commercial license
 (see [License](#license)).
 
-> **Faster than the paper.** On [bicycle across all eight devices](docs/speedup.md#bicycle-on-eight-devices),
-> [InstantGS](docs/instantgs.md) takes **0.88–246.50 s** (**50.31–130.85×** speedup)
-> and Cross3DGS `fast` takes **89.88–7,303.19 s** (**1.28–2.61×** speedup)
-> compared with [camera-ready Cross3DGS](https://github.com/unclearness/cross3dgs/tree/camera-ready) on the same device.
+> **We ported [InstantGS](docs/instantgs.md) to Vulkan.** Run it with `--trainer instantgs`.
+> Across [all eight devices](docs/speedup.md#bicycle-on-eight-devices), training on
+> Mip-NeRF 360's *bicycle* takes **0.88–246.50 s**, a **50.31–130.85× speedup** over
+> [camera-ready Cross3DGS](https://github.com/unclearness/cross3dgs/tree/camera-ready) on the same device.
 
 ## BibTeX
 
@@ -219,9 +220,9 @@ Select the multi-view [InstantGS trainer](docs/instantgs.md) with
 cutoff and 999 updates by default. The CLI defaults to Cross3DGS `fast`,
 which retains the paper's 30,000 updates in the standard-quality preset.
 
-On the RTX PRO 6000, [mean training time per Mip-NeRF 360 scene](docs/speedup.md#seven-scene-desktop-comparison)
-fell from 153.0 s in the paper to 99.35 s with `fast` (1.54× speedup)
-and 0.890 s with InstantGS (171.88× speedup). InstantGS had lower PSNR
+On the RTX PRO 6000, InstantGS averaged **0.890 s per scene** across
+[seven Mip-NeRF 360 scenes](docs/speedup.md#seven-scene-desktop-comparison),
+a **171.88× speedup** over the paper's 153.0 s average. PSNR was lower
 on indoor scenes.
 
 ~~~powershell
