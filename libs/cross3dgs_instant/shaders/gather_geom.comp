@@ -1,0 +1,202 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Writes the outputs of every source Gaussian of a density event into the
+// other half of the ping-pong buffers: geometry with the DC colour, the
+// geometry moments with the SH roots, the densification statistics and the
+// frequency statistics.
+// Requires: LONG_AXIS_LOG_LONG, LONG_AXIS_LOG_OTHER, LONG_AXIS_OFFSET,
+// LONG_AXIS_OPACITY_SCALE, STRUCTURE_SCALE_POWER, STRUCTURE_OPACITY_SCALE,
+// STRUCTURE_OPACITY_CAP.
+#include "common.glsl"
+#include "storage.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer State { uint v[]; } state;
+layout(std430, binding = 1) readonly buffer Counts { uint v[]; } counts;
+layout(std430, binding = 2) readonly buffer Positions { uint v[]; } positions;
+layout(std430, binding = 3) readonly buffer Blocks { uint v[]; } blocks;
+layout(std430, binding = 4) readonly buffer Aux { uint v[]; } aux;
+LARGE_READ(5, GeomSrc, vec4, q, geom)
+LARGE_WRITE(6, GeomDst, vec4, q, geom_dst)
+LARGE_READ(7, MomSrc, uvec4, q, mom)
+LARGE_WRITE(8, MomDst, uvec4, q, mom_dst)
+layout(std430, binding = 9) readonly buffer StatsSrc { uvec4 q[]; } stats;
+layout(std430, binding = 10) writeonly buffer StatsDst { uvec4 q[]; } stats_dst;
+layout(std430, binding = 11) readonly buffer FreqSrc { uvec4 q[]; } freq;
+layout(std430, binding = 12) writeonly buffer FreqDst { uvec4 q[]; } freq_dst;
+layout(push_constant) uniform Params {
+    uint mode;
+    uint iteration;
+    uint capacity;
+    uint probe_capacity;
+} pc;
+
+float row[GEOM_STRIDE];
+
+void writeGeom(uint d) {
+    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+        uint j = k * 4u;
+        WRITE_ROW(geom_dst, d * 4u + k, vec4(row[j], row[j + 1u], row[j + 2u], row[j + 3u]));
+    }
+}
+
+void writeMoments(uint d, uint source, bool keep) {
+    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+        WRITE_ROW(mom_dst, d * 4u + k, keep ? ROW_AT(mom, source * 4u + k) : uvec4(0u));
+    }
+}
+
+void writeStats(uint d, uvec4 value) {
+    stats_dst.q[d] = value;
+}
+
+void writeFreq(uint d, uvec4 value) {
+    freq_dst.q[d] = value;
+}
+
+void rotationColumns(vec4 raw, out vec3 c0, out vec3 c1, out vec3 c2) {
+    vec4 q = raw * inversesqrt(max(dot(raw, raw), 1e-24));
+    float w = q.x, x = q.y, y = q.z, z = q.w;
+    c0 = vec3(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z),
+              2.0 * (x * z - w * y));
+    c1 = vec3(2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z),
+              2.0 * (y * z + w * x));
+    c2 = vec3(2.0 * (x * z + w * y), 2.0 * (y * z - w * x),
+              1.0 - 2.0 * (x * x + y * y));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= state.v[ST_N]) {
+        return;
+    }
+    uint count = counts.v[i];
+    if (count == 0u) {
+        return;
+    }
+    uint dst = blocks.v[i >> SCAN_BLOCK_SHIFT] + positions.v[i];
+    if (dst >= pc.capacity) {
+        return;
+    }
+    count = min(count, pc.capacity - dst);
+    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+        vec4 record = ROW_AT(geom, 4u * i + k);
+        [[unroll]] for (uint j = 0u; j < 4u; j++) row[k * 4u + j] = record[j];
+    }
+    uvec4 old_stats = stats.q[i];
+    uvec4 old_freq = freq.q[i];
+    vec3 parent = vec3(row[0], row[1], row[2]);
+    vec3 raw_scale = vec3(row[4], row[5], row[6]);
+    vec3 c0, c1, c2;
+
+    if (pc.mode == MODE_COPY) {
+        writeGeom(dst);
+        writeMoments(dst, i, true);
+        writeStats(dst, old_stats);
+        writeFreq(dst, old_freq);
+        return;
+    }
+
+    if (pc.mode == MODE_LONG_AXIS) {
+        if (count == 1u) {
+            // Not split: only the gradient sums restart.
+            writeGeom(dst);
+            writeMoments(dst, i, true);
+            writeStats(dst, uvec4(0u, 0u, 0u, old_stats.w));
+            writeFreq(dst, old_freq);
+            return;
+        }
+        rotationColumns(vec4(row[8], row[9], row[10], row[11]), c0, c1, c2);
+        uint axis = 0u;
+        float max_raw = raw_scale.x;
+        if (raw_scale.y > max_raw) {
+            max_raw = raw_scale.y;
+            axis = 1u;
+        }
+        if (raw_scale.z > max_raw) {
+            max_raw = raw_scale.z;
+            axis = 2u;
+        }
+        vec3 direction = axis == 0u ? c0 : (axis == 1u ? c1 : c2);
+        vec3 displacement = direction * (exp(max_raw) * LONG_AXIS_OFFSET);
+        [[unroll]] for (uint k = 0u; k < 3u; k++) {
+            row[4u + k] += k == axis ? LONG_AXIS_LOG_LONG : LONG_AXIS_LOG_OTHER;
+        }
+        if (LONG_AXIS_OPACITY_SCALE != 1.0) {
+            row[3] = logit(sigmoid(row[3]) * LONG_AXIS_OPACITY_SCALE);
+        }
+        for (uint o = 0u; o < count; o++) {
+            vec3 p = o == 0u ? parent + displacement : parent - displacement;
+            row[0] = p.x;
+            row[1] = p.y;
+            row[2] = p.z;
+            uint slot = old_freq.w;
+            if (o != 0u) {
+                slot = atomicAdd(state.v[ST_PROBE_USED], 1u);
+                if (slot >= pc.probe_capacity) {
+                    atomicOr(state.v[ST_FLAGS], FLAG_PROBE_OVERFLOW);
+                    slot = pc.probe_capacity - 1u;
+                }
+            }
+            writeGeom(dst + o);
+            writeMoments(dst + o, i, false);
+            writeStats(dst + o, uvec4(0u, 0u, 0u, pc.iteration << 1u));
+            writeFreq(dst + o, uvec4(0u, 0u, 0u, slot));
+        }
+        return;
+    }
+
+    // Structure event: every output restarts its optimizer state and its
+    // statistics, and opacity is capped.
+    row[3] = logit(min(sigmoid(row[3]), STRUCTURE_OPACITY_CAP));
+    uint keep = aux.v[i];
+    if ((keep & AUX_SPLIT) == 0u) {
+        for (uint o = 0u; o < count; o++) {
+            writeGeom(dst + o);
+            writeMoments(dst + o, i, false);
+            writeStats(dst + o, uvec4(0u));
+            writeFreq(dst + o, uvec4(0u, 0u, 0u, dst + o));
+        }
+        return;
+    }
+    if (STRUCTURE_OPACITY_SCALE != 1.0) {
+        row[3] = logit(min(sigmoid(ROW_AT(geom, i * 4u).w) *
+                                   STRUCTURE_OPACITY_SCALE,
+                           STRUCTURE_OPACITY_CAP));
+    }
+    rotationColumns(vec4(row[8], row[9], row[10], row[11]), c0, c1, c2);
+    uvec3 grid = uvec3(max((old_freq.y >> 16u), 1u),
+                       max((old_freq.z & 0xffffu), 1u),
+                       max((old_freq.z >> 16u), 1u));
+    grid = min(grid, uvec3(SPLIT_K_MAX));
+    vec3 grid_f = vec3(grid);
+    vec3 child_raw = raw_scale - STRUCTURE_SCALE_POWER * log(grid_f);
+    vec3 spacing = 3.4641016151377544 * exp(raw_scale) / grid_f;
+    row[4] = child_raw.x;
+    row[5] = child_raw.y;
+    row[6] = child_raw.z;
+    uint written = 0u;
+    for (uint ix = 0u; ix < grid.x && written < count; ix++) {
+        uint cell_x = 9u * probeCellOf(ix, grid.x);
+        for (uint iy = 0u; iy < grid.y && written < count; iy++) {
+            uint cell_xy = cell_x + 3u * probeCellOf(iy, grid.y);
+            for (uint iz = 0u; iz < grid.z && written < count; iz++) {
+                uint cell = cell_xy + probeCellOf(iz, grid.z);
+                if (((keep >> cell) & 1u) == 0u) {
+                    continue;
+                }
+                vec3 local = spacing * (vec3(float(ix), float(iy), float(iz)) -
+                                        0.5 * (grid_f - vec3(1.0)));
+                vec3 p = parent + c0 * local.x + c1 * local.y + c2 * local.z;
+                row[0] = p.x;
+                row[1] = p.y;
+                row[2] = p.z;
+                uint d = dst + written;
+                writeGeom(d);
+                writeMoments(d, i, false);
+                writeStats(d, uvec4(0u));
+                writeFreq(d, uvec4(0u, 0u, 0u, d));
+                written++;
+            }
+        }
+    }
+}

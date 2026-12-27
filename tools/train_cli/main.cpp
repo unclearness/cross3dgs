@@ -23,6 +23,9 @@
 #include "cross3dgs/gaussian_state.h"
 #include "cross3dgs/schedule_ledger.h"
 #include "cross3dgs/speed_mode.h"
+#ifdef CROSS_3DGS_WITH_INSTANTGS
+#include "instant_cli.h"
+#endif
 #if CROSS_3DGS_VIEWER
 #include "vk_viewer.h"
 #endif
@@ -67,6 +70,45 @@ cross3dgs_viewer::ViewerImage SideBySide(
 }
 #endif  // CROSS_3DGS_VIEWER
 
+#ifdef CROSS_3DGS_WITH_INSTANTGS
+int RunInstant(int argc, char** argv) {
+    using namespace cross3dgs::instant;
+    const auto command = ParseCommandLine(argc, argv, false);
+    if (command.help) return 0;
+    TrainingCallbacks callbacks;
+#if CROSS_3DGS_VIEWER
+    std::unique_ptr<cross3dgs_viewer::VkViewer> viewer;
+    bool open = true;
+    if (command.viewer) {
+        callbacks.preview_every = command.viewer_every;
+        callbacks.preview = [&](uint32_t step, uint32_t total, double,
+                                const cross3dgs::TrainingPreview& preview) {
+            if (!open) return;
+            if (!viewer) {
+                const auto& image = preview.target;
+                const auto h = uint64_t(command.viewer_width) * image.height /
+                               (2 * image.width + 4);
+                viewer = std::make_unique<cross3dgs_viewer::VkViewer>(
+                        command.viewer_width, std::max(1u, static_cast<uint32_t>(h)),
+                        "InstantGS");
+                if (!viewer->valid()) {
+                    open = false;
+                    std::cerr << "viewer unavailable\n";
+                    return;
+                }
+            }
+            viewer->setTitle("InstantGS " + std::to_string(step) + "/" + std::to_string(total));
+            open = viewer->update(SideBySide(preview.target, preview.rendered));
+        };
+    }
+#else
+    if (command.viewer) std::cerr << "viewer unavailable\n";
+#endif
+    Run(command.run, callbacks);
+    return 0;
+}
+#endif
+
 }  // namespace
 
 // The iOS bench app cannot spawn a CLI process, so it compiles this file with
@@ -82,6 +124,9 @@ int main(int argc, char** argv) try {
     // e.g. SPDLOG_LEVEL=debug prints the selected schedule and per-checkpoint
     // progress; the machine-parsed result lines stay on plain stdout.
     spdlog::cfg::load_env_levels();
+#ifdef CROSS_3DGS_WITH_INSTANTGS
+    if (cross3dgs::instant::SelectInstant(argc, argv)) return RunInstant(argc, argv);
+#endif
     std::filesystem::path dataset_root = "data/360_v2";
     std::string scene_name = "bicycle";
     std::string image_dir = "images_4";
@@ -175,7 +220,11 @@ int main(int argc, char** argv) try {
             }
             return argv[i];
         };
-        if (argument == "--dataset-root") dataset_root = value();
+        if (argument == "--trainer") {
+            if (value() != "cross3dgs") {
+                throw std::invalid_argument("this build does not include that trainer");
+            }
+        } else if (argument == "--dataset-root") dataset_root = value();
         else if (argument == "--scene") scene_name = value();
         else if (argument == "--image-dir") image_dir = value();
         else if (argument == "--sparse-dir") sparse_dir = value();
@@ -305,6 +354,10 @@ int main(int argc, char** argv) try {
         else if (argument == "--igs-multistep-update")
             igs_multistep_update = std::stoul(value()) != 0;
         else if (argument == "--help") {
+#ifdef CROSS_3DGS_WITH_INSTANTGS
+            std::cout << "Select --trainer cross3dgs (default) or --trainer instantgs.\n"
+                         "Run cross_3dgs_train --trainer instantgs --help for InstantGS options.\n";
+#endif
             std::cout << "cross_3dgs_train --dataset-root PATH --scene NAME "
                          "--image-dir NAME --sparse-dir PATH "
                          "[--render-initial PNG --camera-index N] "

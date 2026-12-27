@@ -59,16 +59,39 @@ data class OptimizationConfig(
     // quality | normal | fast (cross3dgs/speed_mode.h); independent of the
     // preset, so switching Demo/Full keeps it.
     val speedMode: String = DEFAULT_SPEED_MODE,
+    val trainer: String = STANDARD,
 ) {
+    val isInstant get() = trainer == INSTANT
+
+    fun selectTrainer(name: String, preset: OptimizationPreset): OptimizationConfig {
+        require(name == STANDARD || name == INSTANT) { "Unknown trainer $name" }
+        if (trainer == name) return this
+        return if (name == INSTANT) instant().copy(speedMode = speedMode)
+        else fromPreset(preset).copy(speedMode = speedMode)
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
+        put("trainer", trainer)
         put("iterations", iterations)
         put("gaussian_capacity", gaussianCapacity)
         put("sh_degree", shDegree)
         put("density_strategy", densityStrategy)
-        put("speed_mode", speedMode)
+        if (isInstant) {
+            put("strict_raster", true)
+            put("pair_capacity", INSTANT_PAIR_CAPACITY)
+        } else {
+            put("speed_mode", speedMode)
+        }
     }
 
     companion object {
+        const val STANDARD = "cross3dgs"
+        const val INSTANT = "instantgs"
+        const val INSTANT_PAIR_CAPACITY = 16_777_216
+        fun instant() = OptimizationConfig(
+            trainer = INSTANT, iterations = 999, gaussianCapacity = 2_400_000,
+            shDegree = 3, densityStrategy = INSTANT,
+        )
         const val DEFAULT_SPEED_MODE = "fast"
         val SPEED_MODES = listOf("fast", "normal", "quality")
 
@@ -84,6 +107,13 @@ data class OptimizationConfig(
         ): OptimizationConfig {
             val fallback = fromPreset(fallbackPreset)
             if (json == null) return fallback
+            if (json.optString("trainer") == INSTANT) {
+                val defaults = instant()
+                return defaults.copy(
+                    iterations = json.optInt("iterations", defaults.iterations),
+                    gaussianCapacity = json.optInt("gaussian_capacity", defaults.gaussianCapacity),
+                )
+            }
             return OptimizationConfig(
                 iterations = json.optInt("iterations", fallback.iterations),
                 gaussianCapacity = json.optInt(
@@ -218,7 +248,7 @@ data class ProjectManifest(
     val autoRunToEnd: Boolean = false,
     val stage: PipelineStage = PipelineStage.CAPTURE,
     val preset: OptimizationPreset = OptimizationPreset.DEMO,
-    val optimizationConfig: OptimizationConfig = OptimizationConfig(),
+    val optimizationConfig: OptimizationConfig = OptimizationConfig.instant(),
     val sfmConfig: SfmConfig = SfmConfig(),
     val captureSource: String = "",
     val imageDirectory: String = "training/images",
@@ -241,6 +271,34 @@ data class ProjectManifest(
     val pipelineConfig: Map<String, String> = emptyMap(),
     val lastError: String? = null,
 ) {
+    // Preserve the trainer and budget of resumed runs. Existing automation
+    // uses preset or speed_mode to request Cross3DGS, including Demo when
+    // the manifest's placeholder preset is already Demo.
+    fun launchOptimization(
+        requestedPreset: OptimizationPreset?,
+        trainer: String?,
+        speedMode: String?,
+    ): OptimizationConfig {
+        val selected = trainer ?: if (requestedPreset != null || speedMode != null) {
+            OptimizationConfig.STANDARD
+        } else {
+            optimizationConfig.trainer
+        }
+        val config = if (selected == OptimizationConfig.STANDARD &&
+            requestedPreset != null && requestedPreset != preset) {
+            OptimizationConfig.fromPreset(requestedPreset)
+                .copy(speedMode = optimizationConfig.speedMode)
+        } else {
+            optimizationConfig.selectTrainer(selected, requestedPreset ?: preset)
+        }
+        if (speedMode == null) return config
+        require(!config.isInstant) { "speed_mode applies only to Cross3DGS" }
+        require(speedMode in OptimizationConfig.SPEED_MODES) {
+            "speed_mode must be one of ${OptimizationConfig.SPEED_MODES}: $speedMode"
+        }
+        return config.copy(speedMode = speedMode)
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("schema_version", schemaVersion)
         put("project_id", projectId)

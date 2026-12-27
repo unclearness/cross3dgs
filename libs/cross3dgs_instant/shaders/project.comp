@@ -1,0 +1,36 @@
+#version 450
+// Projects every Gaussian into every view of the batch, evaluates its colour
+// and emits one (tile | depth, splat) pair per touched tile.  One thread per
+// Gaussian walks the views, so a Gaussian's record is read once per draw.
+// Keep the footprint live through pair emission. One reservation per subgroup
+// and view avoids a second projection or an array of per-view footprints.
+// A splat that covers many tiles is queued for project_large, which writes
+// its pairs with one thread per tile slice.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "common.glsl"
+#include "storage.glsl"
+#include "subgroup.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer State { uint v[]; } state;
+layout(std430, binding = 1) readonly buffer Cams { float v[]; } cams;
+LARGE_READ(2, Geom, vec4, q, geom)
+LARGE_READ(3, Rest, uvec4, q, rest_sh)
+LARGE_WRITE(4, Splats, uvec4, q, splats)
+layout(std430, binding = 5) writeonly buffer SplatFlags { uint v[]; } splat_flags;
+LARGE_WRITE(6, Grads, vec4, q, grads)
+layout(std430, binding = 7) writeonly buffer Keys { uint v[]; } keys;
+layout(std430, binding = 8) writeonly buffer Vals { uint v[]; } vals;
+layout(std430, binding = 9) writeonly buffer Large { uint v[]; } large;
+#include "frame.glsl"
+#define GEOM_VEC4
+#include "projection.glsl"
+#include "sh.glsl"
+#include "codec.glsl"
+#include "project.glsl"
+
+void main() {
+    uint index = projectionIndex();
+    if (index < state.v[ST_N]) projectBatch(index);
+}

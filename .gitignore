@@ -13,9 +13,9 @@ out
 __pycache__/
 *.pyc
 
-# VkSplat checkout used by scripts/benchmark_vksplat.py.
+# Optional local checkouts for baseline comparisons.
 external/vksplat/
-
+external/instantgs/
 
 # Signing material and per-user IDE state.
 *.jks

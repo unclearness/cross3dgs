@@ -85,6 +85,9 @@ $so = Join-Path $jniDir "libcross3dgs_sfm_jni.so"
 Copy-Item -LiteralPath (Join-Path $buildDir "libcross3dgs_sfm_jni.so") -Destination $so -Force
 & (Join-Path $llvm "bin\llvm-strip.exe") $so
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& cmake -DSFM_PLATFORM=android "-DSFM_LIBRARY=$so" -DSFM_RECORD=ON `
+    -P (Join-Path $PSScriptRoot "sfm_artifact.cmake")
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host ("SfM JNI: " + $so + " (" + [math]::Round((Get-Item $so).Length / 1MB, 1) + " MB)")
 Write-Host "SfM JNI SHA-256: $((Get-FileHash -LiteralPath $so -Algorithm SHA256).Hash)"

@@ -438,8 +438,6 @@ Scene LoadColmapScene(const std::filesystem::path& scene_path,
         }
     }
     scene.cameras.reserve(raw_images.size());
-    std::vector<glm::mat4> camera_to_world;
-    camera_to_world.reserve(raw_images.size());
     for (uint32_t index = 0; index < raw_images.size(); index++) {
         const auto& raw_image = raw_images[index];
         const auto found = raw_cameras.find(raw_image.camera_id);
@@ -456,34 +454,40 @@ Scene LoadColmapScene(const std::filesystem::path& scene_path,
                 found->second, raw_image, scene.scene_path / image_dir /
                                                    raw_image.name,
                 index, eval_interval, dimensions->second));
-        camera_to_world.push_back(glm::inverse(scene.cameras.back().world_to_camera));
     }
-    if (normalize_world) {
-        const glm::mat4 first = SimilarityFromCameras(camera_to_world);
-        ApplyTransform(first, camera_to_world, scene.points);
-        const glm::mat4 second = PrincipalAxes(scene.points);
-        ApplyTransform(second, camera_to_world, scene.points);
-        scene.dataset_transform = second * first;
-        std::vector<float> z;
-        z.reserve(scene.points.size());
-        float mean = 0.0f;
-        for (const auto& point : scene.points) {
-            z.push_back(point.position.z);
-            mean += point.position.z;
-        }
-        mean /= static_cast<float>(scene.points.size());
-        if (Median(z) > mean) {
-            glm::mat4 flip(1.0f);
-            flip[1][1] = -1.0f;
-            flip[2][2] = -1.0f;
-            ApplyTransform(flip, camera_to_world, scene.points);
-            scene.dataset_transform = flip * scene.dataset_transform;
-        }
-        for (size_t i = 0; i < scene.cameras.size(); i++) {
-            scene.cameras[i].world_to_camera = glm::inverse(camera_to_world[i]);
-        }
-    }
+    if (normalize_world) NormalizeColmapScene(scene);
     return scene;
+}
+
+void NormalizeColmapScene(Scene& scene) {
+    std::vector<glm::mat4> camera_to_world;
+    camera_to_world.reserve(scene.cameras.size());
+    for (const auto& camera : scene.cameras) {
+        camera_to_world.push_back(glm::inverse(camera.world_to_camera));
+    }
+    const glm::mat4 first = SimilarityFromCameras(camera_to_world);
+    ApplyTransform(first, camera_to_world, scene.points);
+    const glm::mat4 second = PrincipalAxes(scene.points);
+    ApplyTransform(second, camera_to_world, scene.points);
+    scene.dataset_transform = second * first;
+    std::vector<float> z;
+    z.reserve(scene.points.size());
+    float mean = 0.0f;
+    for (const auto& point : scene.points) {
+        z.push_back(point.position.z);
+        mean += point.position.z;
+    }
+    mean /= static_cast<float>(scene.points.size());
+    if (Median(z) > mean) {
+        glm::mat4 flip(1.0f);
+        flip[1][1] = -1.0f;
+        flip[2][2] = -1.0f;
+        ApplyTransform(flip, camera_to_world, scene.points);
+        scene.dataset_transform = flip * scene.dataset_transform;
+    }
+    for (size_t i = 0; i < scene.cameras.size(); i++) {
+        scene.cameras[i].world_to_camera = glm::inverse(camera_to_world[i]);
+    }
 }
 
 float CameraExtentSceneScale(const std::vector<Camera>& cameras) {

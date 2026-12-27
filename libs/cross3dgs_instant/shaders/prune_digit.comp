@@ -1,0 +1,45 @@
+#version 450
+// One level of the exact k-th smallest selection of the optimizer prune:
+// finds the histogram bin that holds the target rank and narrows the key
+// prefix.  After level 2 the 32-bit cut key and the number of ties to remove
+// are known.
+// Requires: PRUNE_FRACTION.
+#include "common.glsl"
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer State { uint v[]; } state;
+layout(std430, binding = 1) readonly buffer Histogram { uint v[]; } histogram;
+layout(push_constant) uniform Params { uint level; } pc;
+
+void main() {
+    uint rank = state.v[ST_PRUNE_RANK];
+    uint prefix = state.v[ST_PRUNE_PREFIX];
+    if (pc.level == 0u) {
+        uint live = state.v[ST_N];
+        uint ineligible = histogram.v[0xff800000u >> 21u];
+        int max_remove = min(int(PRUNE_FRACTION * float(live)), int(live) - 1);
+        int target = min(max_remove, int(live) - int(ineligible) - 1);
+        rank = target > 0 ? uint(target) : PRUNE_DISABLED;
+        prefix = 0u;
+    }
+    if (rank != PRUNE_DISABLED) {
+        uint bins = pc.level == 2u ? 1024u : PRUNE_BINS;
+        uint base = pc.level * PRUNE_BINS;
+        uint bin = 0u;
+        for (; bin + 1u < bins; bin++) {
+            uint count = histogram.v[base + bin];
+            if (rank < count) {
+                break;
+            }
+            rank -= count;
+        }
+        prefix = (prefix << (pc.level == 2u ? 10u : 11u)) | bin;
+    }
+    state.v[ST_PRUNE_RANK] = rank;
+    state.v[ST_PRUNE_PREFIX] = prefix;
+    if (pc.level == 2u) {
+        bool on = rank != PRUNE_DISABLED;
+        state.v[ST_PRUNE_CUT] = on ? prefix : 0u;
+        state.v[ST_PRUNE_TIES] = on ? rank : 0u;
+        state.v[ST_TIE_COUNTER] = 0u;
+    }
+}

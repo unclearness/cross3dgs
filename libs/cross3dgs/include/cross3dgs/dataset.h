@@ -65,6 +65,11 @@ Scene LoadColmapScene(const std::filesystem::path& scene_path,
                       uint32_t eval_interval = 8,
                       bool normalize_world = true);
 
+// Apply the same world normalization as LoadColmapScene(..., true) to
+// raw COLMAP geometry. The resulting dataset_transform maps raw points
+// into the normalized frame.
+void NormalizeColmapScene(Scene& scene);
+
 // Matches VkSplat/GSplat: maximum camera-center distance from the mean center,
 // expanded by ten percent. All cameras, including validation views, contribute.
 float CameraExtentSceneScale(const std::vector<Camera>& cameras);

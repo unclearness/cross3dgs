@@ -1,0 +1,20 @@
+#version 450
+// Zeroes the probe rows in use; a structure event restarts them all.
+#include "common.glsl"
+#include "storage.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer State { uint v[]; } state;
+LARGE_WRITE(1, ProbeCount, uint, v, probe_count)
+LARGE_WRITE(2, ProbeLoss, float, v, probe_loss)
+layout(push_constant) uniform Params { uint probe_capacity; } pc;
+
+void main() {
+    // Sweep a block of 64 rows in contiguous 64-word stripes.
+    uint rows = min(state.v[ST_PROBE_USED], pc.probe_capacity);
+    uint base = linearGroup() * 64u * PROBE_CELLS;
+    for (uint i = gl_LocalInvocationIndex; i < 64u * PROBE_CELLS; i += 64u) {
+        if (base + i >= rows * PROBE_CELLS) break;
+        WRITE_WORD(probe_count, base + i, 0u);
+        WRITE_WORD(probe_loss, base + i, 0.0);
+    }
+}

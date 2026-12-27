@@ -86,4 +86,6 @@ while IFS= read -r archive; do archives+=("${archive}"); done < <(
 rm -f "${out}/libcross3dgs_sfm.a"
 xcrun libtool -static -no_warning_for_no_symbols -o "${out}/libcross3dgs_sfm.a" "${archives[@]}" 2>/dev/null
 cp "${sfm_source}/include/cross3dgs_sfm.h" "${out}/cross3dgs_sfm.h"
+cmake -DSFM_PLATFORM=ios -DSFM_LIBRARY="${out}/libcross3dgs_sfm.a" -DSFM_RECORD=ON \
+    -P "${repo_root}/scripts/sfm_artifact.cmake"
 echo "merged ${#archives[@]} archives -> ${out}/libcross3dgs_sfm.a ($(du -h "${out}/libcross3dgs_sfm.a" | cut -f1))"

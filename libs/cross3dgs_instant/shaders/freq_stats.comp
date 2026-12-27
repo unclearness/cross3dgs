@@ -1,0 +1,237 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Frequency and probe statistics of the evidence-guided density control.
+// A (Gaussian, view) pair is active when the Gaussian was hit with high
+// transmittance, is opaque enough and has a large enough mean gradient.  Each
+// active view compares the projected axis lengths with the local image
+// wavelength (structure-tensor map), and probes a 3x3x3 lattice around the
+// Gaussian for frequency and loss evidence.
+// Requires: FREQ_OPACITY, FREQ_GRAD2, ETA_HIGH, ETA_LOW, PROBE_RADIUS, PROBES,
+// FREQ_SEED.
+#include "common.glsl"
+#include "storage.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer State { uint v[]; } state;
+layout(std430, binding = 1) readonly buffer Cams { float v[]; } cams;
+LARGE_READ(2, Geom, float, v, geom)
+LARGE_READ(3, Grads, float, v, grads)
+layout(std430, binding = 4) readonly buffer SplatFlags { uint v[]; } splat_flags;
+layout(std430, binding = 5) buffer Freq { uint v[]; } freq;
+LARGE_RW(6, ProbeCount, uint, v, probe_count)
+LARGE_RW(7, ProbeLoss, float, v, probe_loss)
+LARGE_READ(8, StMaps, float, v, st_maps)
+#ifdef MATRIX_BACKWARD
+// loss.comp packs gain-scaled halves for the paired backward kernel. The
+// absolute sum is the high half of each pixel's second word.
+layout(std430, binding = 9) readonly buffer DImage { uint v[]; } dimage;
+#else
+layout(std430, binding = 9) readonly buffer DImage { float v[]; } dimage;
+#endif
+#include "frame.glsl"
+#include "projection.glsl"
+
+// Zero-padded bilinear sample of a float image stored at `base` with `stride`
+// floats per pixel.
+float sampleMap(uint base, vec2 p, ivec2 size) {
+    vec2 f0 = floor(clamp(p, vec2(-4.0), vec2(size) + 4.0));
+    ivec2 i0 = ivec2(f0);
+    vec2 w1 = clamp(p - f0, 0.0, 1.0);
+    float sum = 0.0;
+    for (int dy = 0; dy < 2; dy++) {
+        int y = i0.y + dy;
+        if (y < 0 || y >= size.y) {
+            continue;
+        }
+        float wy = dy == 1 ? w1.y : 1.0 - w1.y;
+        for (int dx = 0; dx < 2; dx++) {
+            int x = i0.x + dx;
+            if (x < 0 || x >= size.x) {
+                continue;
+            }
+            float w = wy * (dx == 1 ? w1.x : 1.0 - w1.x);
+            sum += w * WORD_AT(st_maps, base + uint(y) * uint(size.x) + uint(x));
+        }
+    }
+    return sum;
+}
+
+#if PROBES
+// Probe centres are inside the image, unlike the jittered sampleMap
+// coordinates. Share the four bilinear taps between frequency and loss.
+// At the right and bottom edges keep the valid weights unchanged and
+// redirect zero-weight reads to the last valid pixel.
+vec2 sampleProbe(uint view, uint map_base, vec2 p, ivec2 size) {
+    uvec2 lo = uvec2(p);
+    uvec2 hi = min(lo + 1u, uvec2(size) - 1u);
+    vec2 w1 = p - vec2(lo);
+    vec2 w0 = 1.0 - w1;
+    if (hi.x == lo.x) w1.x = 0.0;
+    if (hi.y == lo.y) w1.y = 0.0;
+    vec4 weights = vec4(w0.x, w1.x, w0.x, w1.x) * vec4(w0.yy, w1.yy);
+    uvec4 offsets = uvec4(lo.x, hi.x, lo.x, hi.x) +
+                     uint(size.x) * uvec4(lo.y, lo.y, hi.y, hi.y);
+    uint image_base = view * pc.width * pc.height;
+    vec2 sum = vec2(0.0);
+    [[unroll]] for (int i = 0; i < 4; i++) {
+        uint pixel = image_base + offsets[i];
+        sum.x += weights[i] * WORD_AT(st_maps, map_base + offsets[i]);
+#ifdef MATRIX_BACKWARD
+        sum.y += weights[i] * unpackHalf2x16(dimage.v[2u * pixel + 1u]).y;
+#else
+        sum.y += weights[i] * dimage.v[4u * pixel + 3u];
+#endif
+    }
+#ifdef MATRIX_BACKWARD
+    sum.y /= exp2(float(max(0, findMSB(pc.width * pc.height) - 8)));
+#endif
+    return sum;
+}
+#endif
+
+vec2 hashNormal(uint index, uint seed) {
+    uint s0 = pcg(seed);
+    uint s1 = pcg(s0 ^ 0x85ebca6bu);
+    float u1 = (float(pcg(index ^ s0) >> 8u) + 1.0) * (1.0 / 16777216.0);
+    float u2 = float(pcg(index ^ s1) >> 8u) * (1.0 / 16777216.0);
+    float r = sqrt(-2.0 * log(u1));
+    float angle = 6.2831853071795864 * u2;
+    return r * vec2(cos(angle), sin(angle));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint n = state.v[ST_N];
+    if (i >= n || state.v[ST_PAIRS] > pc.pair_cap) {
+        return;
+    }
+    uint gb = i * GEOM_STRIDE;
+    if (!(sigmoid(WORD_AT(geom, gb + 3u)) > FREQ_OPACITY)) {
+        return;
+    }
+    uint active_views = 0u;
+    for (uint v = 0u; v < pc.views; v++) {
+        uint splat = v * n + i;
+        if ((splat_flags.v[i] & (1u << v)) == 0u) {
+            continue;
+        }
+        uint rb = splat * GRAD_STRIDE;
+        vec2 g2d = vec2(WORD_AT(grads, rb), WORD_AT(grads, rb + 1u));
+        if (WORD_AT(grads, rb + 11u) != 0.0 && dot(g2d, g2d) > FREQ_GRAD2) {
+            active_views |= 1u << v;
+        }
+    }
+    if (active_views == 0u) {
+        return;
+    }
+
+    Gaussian g = loadGaussian(i);
+    vec2 size = vec2(float(pc.width), float(pc.height));
+    ivec2 isize = ivec2(pc.width, pc.height);
+    vec2 centre = 0.5 * (size - vec2(1.0));
+    uint fb = i * FREQ_STRIDE;
+    uint f0 = freq.v[fb];
+    uint f1 = freq.v[fb + 1u];
+    uint f2 = freq.v[fb + 2u];
+    uint view_count = f0 & 0xffffu;
+    uint high_count = f0 >> 16u;
+    uint low_count = f1 & 0xffffu;
+    uvec3 split_k = uvec3(f1 >> 16u, f2 & 0xffffu, f2 >> 16u);
+    uint cells[PROBE_CELLS];
+    float cell_loss[PROBE_CELLS];
+    [[unroll]] for (uint c = 0u; c < PROBE_CELLS; c++) {
+        cells[c] = 0u;
+        cell_loss[c] = 0.0;
+    }
+    float loss_scale = size.x * size.y / 3.0;
+
+    for (uint rem = active_views; rem != 0u; rem &= rem - 1u) {
+        uint v = uint(findLSB(rem));
+        Camera cam = loadCamera(pc.view_ids[v]);
+        Projection pr = projectGaussian(cam, g, size);
+        if (!pr.front) {
+            continue;
+        }
+        uint map_base = pc.target_ids[v] * pc.width * pc.height;
+        vec2 eps = hashNormal(i, pc.iteration * 8u + v + FREQ_SEED);
+        float l11 = sqrt(max(pr.cov.x + kFilterVariance, 1e-6));
+        float l21 = pr.cov.y / l11;
+        float l22 = sqrt(max(pr.cov.z + kFilterVariance - l21 * l21, 1e-6));
+        vec2 sample_at = pr.pix + vec2(l11 * eps.x, l21 * eps.x + l22 * eps.y);
+        float frequency = sampleMap(map_base, sample_at, isize) + 1e-5;
+        vec3 eta = sqrt(pr.u0 * pr.u0 + pr.u1 * pr.u1 + 1e-8) * frequency;
+        split_k = max(split_k, uvec3(min(ceil(sqrt(max(eta, vec3(1.0)))),
+                                         vec3(65535.0))));
+        float eta_max = max(eta.x, max(eta.y, eta.z));
+        if (eta_max > ETA_HIGH) {
+            high_count = min(high_count + 1u, 65535u);
+        } else if (eta_max <= ETA_LOW) {
+            low_count = min(low_count + 1u, 65535u);
+        }
+        view_count = min(view_count + 1u, 65535u);
+
+#if PROBES
+        // Principal axes in view space, scaled by the Gaussian's extents.
+        vec3 ax0 = vec3(dot(cam.r0, g.c0), dot(cam.r1, g.c0),
+                        dot(cam.r2, g.c0)) * g.scale.x;
+        vec3 ax1 = vec3(dot(cam.r0, g.c1), dot(cam.r1, g.c1),
+                        dot(cam.r2, g.c1)) * g.scale.y;
+        vec3 ax2 = vec3(dot(cam.r0, g.c2), dot(cam.r1, g.c2),
+                        dot(cam.r2, g.c2)) * g.scale.z;
+#ifndef OFFSET_PRINCIPAL_POINT
+        vec2 lim = kFrustumGuard * vec2(cam.tanx, cam.tany);
+#endif
+        [[unroll]] for (uint c = 0u; c < PROBE_CELLS; c++) {
+            vec3 offset = (vec3(float(c / 9u), float((c / 3u) % 3u),
+                                float(c % 3u)) - vec3(1.0)) * PROBE_RADIUS;
+            vec3 pv = pr.tv + ax0 * offset.x + ax1 * offset.y + ax2 * offset.z;
+            if (!(pv.z > kNearPlane)) {
+                continue;
+            }
+            float inv_z = 1.0 / pv.z;
+            vec2 ratio = pv.xy * inv_z;
+            vec2 at = pr.focal * ratio + centre;
+#ifdef OFFSET_PRINCIPAL_POINT
+            at += size * cam.principal_offset;
+#endif
+            if (!(at.x >= 0.0 && at.x < size.x && at.y >= 0.0 && at.y < size.y)) {
+                continue;
+            }
+            vec2 evidence = sampleProbe(v, map_base, at, isize);
+            float probe_frequency = evidence.x + 1e-5;
+#ifdef OFFSET_PRINCIPAL_POINT
+            vec2 cr = clamp(ratio, cam.guard_min, cam.guard_max);
+#else
+            vec2 cr = clamp(ratio, -lim, lim);
+#endif
+            float J00 = pr.focal.x * inv_z;
+            float J02 = -J00 * cr.x;
+            float J11 = pr.focal.y * inv_z;
+            float J12 = -J11 * cr.y;
+            vec3 u = J00 * vec3(ax0.x, ax1.x, ax2.x) +
+                     J02 * vec3(ax0.z, ax1.z, ax2.z);
+            vec3 w = J11 * vec3(ax0.y, ax1.y, ax2.y) +
+                     J12 * vec3(ax0.z, ax1.z, ax2.z);
+            vec3 a2 = u * u + w * w + 1e-8;
+            float a_max = max(a2.x, max(a2.y, a2.z));
+            cells[c] += 1u;
+            if (sqrt(a_max) * probe_frequency > ETA_HIGH) {
+                cells[c] += 65536u;
+            }
+            cell_loss[c] += evidence.y * loss_scale;
+        }
+#endif
+    }
+
+    freq.v[fb] = view_count | (high_count << 16u);
+    freq.v[fb + 1u] = low_count | (split_k.x << 16u);
+    freq.v[fb + 2u] = split_k.y | (split_k.z << 16u);
+#if PROBES
+    uint slot = min(freq.v[fb + 3u], pc.aux0 - 1u);
+    [[unroll]] for (uint c = 0u; c < PROBE_CELLS; c++) {
+        if (cells[c] != 0u) {
+            WRITE_WORD(probe_count, slot * PROBE_CELLS + c, WORD_AT(probe_count, slot * PROBE_CELLS + c) + cells[c]);
+            WRITE_WORD(probe_loss, slot * PROBE_CELLS + c, WORD_AT(probe_loss, slot * PROBE_CELLS + c) + cell_loss[c]);
+        }
+    }
+#endif
+}

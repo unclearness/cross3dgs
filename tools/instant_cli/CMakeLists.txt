@@ -1,0 +1,12 @@
+add_library(cross3dgs_instant_cli STATIC instant_cli.cpp)
+target_include_directories(cross3dgs_instant_cli PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(cross3dgs_instant_cli PUBLIC cross3dgs_instant)
+target_compile_definitions(cross3dgs_instant_cli INTERFACE CROSS_3DGS_WITH_INSTANTGS=1)
+if(MSVC)
+    target_compile_options(cross3dgs_instant_cli PRIVATE /W4 /permissive- /utf-8)
+endif()
+
+if(CROSS_3DGS_BUILD_TOOLS)
+    add_executable(cross_3dgs_instant main.cpp)
+    target_link_libraries(cross_3dgs_instant PRIVATE cross3dgs_instant_cli)
+endif()

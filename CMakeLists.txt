@@ -9,6 +9,12 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 option(CROSS_3DGS_BUILD_TESTS "Build cross_3dgs tests" ON)
 option(CROSS_3DGS_BUILD_TOOLS "Build cross_3dgs desktop tools" ON)
 
+if(CROSS_3DGS_BUILD_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    # The replay test uses Objective-C++. Keep GLFW's .m sources in
+    # Objective-C mode when CMake selects the source languages.
+    enable_language(OBJC OBJCXX)
+endif()
+
 # The train_cli live viewer (--viewer) is a debugging aid: it opens its own
 # GLFW window with its own Vulkan instance and function table alongside the
 # training context. Official benchmarks always run headless, so the viewer can
@@ -38,6 +44,10 @@ FetchContent_MakeAvailable(glm)
 
 add_subdirectory(libs/cross3dgs_gpu)
 add_subdirectory(libs/cross3dgs)
+add_subdirectory(libs/cross3dgs_instant EXCLUDE_FROM_ALL)
+if(CROSS_3DGS_BUILD_TOOLS OR CROSS_3DGS_IOS_INSTANTGS)
+    add_subdirectory(tools/instant_cli)
+endif()
 if(CROSS_3DGS_BUILD_TOOLS)
     add_subdirectory(tools/train_cli)
     add_subdirectory(tools/schedule_spec_cli)

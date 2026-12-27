@@ -11,6 +11,7 @@
 // without a console attached.
 //
 // App-level arguments (stripped before the trainer sees argv):
+//   --ios-instantgs          select the optional InstantGS CLI (first argument)
 //   --ios-run-root <path>   directory (after @DOCUMENTS@/@BUNDLE@
 //                           substitution) receiving console.log,
 //                           telemetry.csv, caps.json, device_state.json and
@@ -56,6 +57,9 @@
 
 // tools/train_cli/main.cpp compiled with CROSS_3DGS_TRAIN_MAIN_AS_LIBRARY.
 int cross3dgs_train_main(int argc, char** argv);
+#ifdef CROSS_3DGS_WITH_INSTANTGS
+#include "instant_cli.h"
+#endif
 
 // android/app/src/main/cpp/device_caps.cpp (platform-neutral Vulkan probe;
 // the namespace name is historical).
@@ -423,13 +427,14 @@ void AppendTelemetryRow(const char* event) {
 - (void)startTrainingWithArgs:(NSArray<NSString*>*)args {
     // Keep the argv storage alive for the lifetime of the training thread.
     auto storage = std::make_shared<std::vector<std::string>>();
-    storage->push_back("cross3dgs_train");
-    for (NSString* arg in args) {
-        storage->push_back(SubstitutePlaceholders(Utf8(arg)));
+    const bool instant = [args.firstObject isEqualToString:@"--ios-instantgs"];
+    storage->push_back(instant ? "cross_3dgs_instant" : "cross_3dgs_train");
+    for (NSUInteger i = instant ? 1 : 0; i < args.count; ++i) {
+        storage->push_back(SubstitutePlaceholders(Utf8(args[i])));
     }
     [self writeRunStatus:@"running" exitCode:-1];
     AppDelegate* __weak weak_self = self;
-    std::thread([weak_self, storage] {
+    std::thread([weak_self, storage, instant] {
         std::vector<char*> argv;
         argv.reserve(storage->size());
         for (auto& arg : *storage) {
@@ -442,8 +447,17 @@ void AppendTelemetryRow(const char* event) {
         printf("\n");
         int exit_code = 1;
         try {
-            exit_code = cross3dgs_train_main(static_cast<int>(argv.size()),
-                                             argv.data());
+            if (instant) {
+#ifdef CROSS_3DGS_WITH_INSTANTGS
+                exit_code = cross3dgs::instant::RunStandalone(
+                        static_cast<int>(argv.size()), argv.data());
+#else
+                fprintf(stderr, "[run] build with CROSS_3DGS_IOS_INSTANTGS=ON\n");
+#endif
+            } else {
+                exit_code = cross3dgs_train_main(static_cast<int>(argv.size()),
+                                                argv.data());
+            }
         } catch (const std::exception& error) {
             fprintf(stderr, "[run] uncaught exception: %s\n", error.what());
         } catch (...) {

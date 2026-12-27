@@ -1,0 +1,40 @@
+#version 450
+// First half of the output-count prefix sum: exclusive prefix inside each
+// block of 4096 Gaussians and the block totals.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer State { uint v[]; } state;
+layout(std430, binding = 1) readonly buffer Counts { uint v[]; } counts;
+layout(std430, binding = 2) writeonly buffer Positions { uint v[]; } positions;
+layout(std430, binding = 3) writeonly buffer Blocks { uint v[]; } blocks;
+
+shared uint s_sum[256];
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uint n = state.v[ST_N];
+    uint base = gl_WorkGroupID.x * SCAN_BLOCK + lid * 16u;
+    uint local[16];
+    uint sum = 0u;
+    for (uint k = 0u; k < 16u; k++) {
+        local[k] = sum;
+        sum += base + k < n ? counts.v[base + k] : 0u;
+    }
+    s_sum[lid] = sum;
+    barrier();
+    for (uint d = 1u; d < 256u; d <<= 1u) {
+        uint left = lid >= d ? s_sum[lid - d] : 0u;
+        barrier();
+        s_sum[lid] += left;
+        barrier();
+    }
+    uint before = s_sum[lid] - sum;
+    for (uint k = 0u; k < 16u; k++) {
+        if (base + k < n) {
+            positions.v[base + k] = before + local[k];
+        }
+    }
+    if (lid == 255u) {
+        blocks.v[gl_WorkGroupID.x] = s_sum[255];
+    }
+}

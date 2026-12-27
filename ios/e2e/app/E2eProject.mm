@@ -1,8 +1,6 @@
 #import "E2eProject.h"
 
-#import <UIKit/UIKit.h>
-#include <sys/utsname.h>
-
+#include <exception>
 #include <string>
 
 #include "E2ePipeline.h"
@@ -196,6 +194,72 @@ BOOL E2eCopyTreeNoOverwrite(NSString* source, NSString* destination,
     }
 }
 
+- (NSDictionary*)reuseRegistrationFrom:(E2eWorkspace*)source {
+    NSDictionary* manifest = [source loadManifest];
+    const NSInteger registered = [manifest[@"registered_images"] integerValue];
+    if (![manifest[@"stage"] isEqual:@"complete"] || registered < 8 ||
+        ![manifest[@"run_id"] isEqual:source.root.lastPathComponent]) {
+        [NSException raise:@"E2eReplay" format:@"Select a completed run with at least eight registered images"];
+    }
+    [self requireEmpty:_trainingRoot label:@"training scene"];
+    [self requireEmpty:_captureDir label:@"capture"];
+    [self requireEmpty:_framePriorsFile label:@"frame priors"];
+    [self requireEmpty:_screenshotsDir label:@"screenshots"];
+    [self requireEmpty:_output label:@"optimization"];
+    NSFileManager* manager = NSFileManager.defaultManager;
+    NSDictionary* hashes = manifest[@"artifact_sha256"];
+    // Read the registered names from the verified copy of images.bin. No
+    // absolute paths from an old app container are used to locate files.
+    void (^copyFile)(NSString*) = ^(NSString* relative) {
+        NSString* expected = hashes[relative];
+        NSString* from = [source.root stringByAppendingPathComponent:relative];
+        NSString* to = [self.root stringByAppendingPathComponent:relative];
+        NSError* error = nil;
+        if (![expected isKindOfClass:NSString.class] || expected.length != 64 ||
+            ![[manager attributesOfItemAtPath:from error:&error].fileType isEqual:NSFileTypeRegular] ||
+            ![manager copyItemAtPath:from toPath:to error:&error]) {
+            [NSException raise:@"E2eReplay" format:@"Cannot copy %@ (%@)", relative,
+                                                   error.localizedDescription ?: @"missing inventory entry or file"];
+        }
+        if (![E2eSha256(to) isEqualToString:expected]) {
+            [NSException raise:@"E2eReplay" format:@"Hash mismatch for %@", relative];
+        }
+    };
+    try {
+        for (NSString* file in @[ @"cameras.bin", @"images.bin", @"points3D.bin" ]) {
+            copyFile([@"training/sparse/0" stringByAppendingPathComponent:file]);
+        }
+        const auto names = cross3dgs_ios::ColmapRegisteredImageNames(
+                [_trainingSparse stringByAppendingPathComponent:@"images.bin"].fileSystemRepresentation);
+        if (names.size() != static_cast<size_t>(registered)) {
+            [NSException raise:@"E2eReplay" format:@"Registered image count does not match the source run"];
+        }
+        for (const auto& name : names) {
+            NSString* image = [NSString stringWithUTF8String:name.c_str()];
+            if (!image.length || ![image isEqual:image.lastPathComponent] ||
+                [image isEqual:@"."] || [image isEqual:@".."]) {
+                [NSException raise:@"E2eReplay" format:@"Invalid registered image name"];
+            }
+            copyFile([@"training/images" stringByAppendingPathComponent:image]);
+        }
+        if (hashes[@"extract/frame_priors.txt"] || [manager fileExistsAtPath:source.framePriorsFile] ||
+            [manifest[@"gravity_prior_count"] integerValue] > 0 || [manifest[@"position_prior_count"] integerValue] > 0) {
+            copyFile(@"extract/frame_priors.txt");
+        }
+        for (NSString* stage in @[ @"extract", @"sfm" ]) {
+            NSString* shot = manifest[@"screenshots"][stage];
+            if (![shot isKindOfClass:NSString.class] || ![shot.pathExtension.lowercaseString isEqual:@"png"] ||
+                ![shot.stringByDeletingLastPathComponent isEqual:@"screenshots"]) {
+                [NSException raise:@"E2eReplay" format:@"Missing source %@ screenshot", stage];
+            }
+            copyFile(shot);
+        }
+    } catch (const std::exception& error) {
+        [NSException raise:@"E2eReplay" format:@"%s", error.what()];
+    }
+    return manifest;
+}
+
 - (NSString*)relative:(NSString*)path {
     if ([path hasPrefix:[_root stringByAppendingString:@"/"]]) {
         return [path substringFromIndex:_root.length + 1];
@@ -363,7 +427,8 @@ NSDictionary* E2ePipelineConfig(NSInteger frameTargetCount,
     const BOOL shared = [sfmConfig[@"shared_intrinsics"] boolValue];
     // Keys and values follow ProjectEvidence.pipelineConfig on Android; the
     // iOS-only entries name the capture API and the decoder.
-    return @{
+    const BOOL instant = [optimizationConfig[@"trainer"] isEqual:@"instantgs"];
+    NSMutableDictionary* config = [@{
         @"platform" : @"ios",
         @"capture_api" : @"arkit_world_tracking_avassetwriter_h264",
         @"frame_extractor" : @"uniform_nx2_candidates_sharpest_luma_v2",
@@ -386,7 +451,8 @@ NSDictionary* E2ePipelineConfig(NSInteger frameTargetCount,
         // Display-only observer that shares the CPU with SfM; recorded for timing.
         @"sfm_live_preview" : sfmLivePreview ? @"library_rendered_max_4fps" : @"disabled",
         @"optimizer_initialization" : @"colmap_sparse_points",
-        @"optimizer_training_view_seed" : @"42",
+        @"optimizer_trainer" : instant ? @"instantgs" : @"cross3dgs",
+        @"optimizer_training_view_seed" : instant ? @"0" : @"42",
         @"optimizer_eval_interval" : @"8",
         @"optimizer_holdout_rule" : @"sorted_image_index_modulo_eval_interval_zero_based",
         @"optimizer_holdout_evaluator" : @"native_psnr_plus_render_target_png_for_host_rescoring",
@@ -394,14 +460,38 @@ NSDictionary* E2ePipelineConfig(NSInteger frameTargetCount,
         @"optimizer_gaussian_capacity" : [optimizationConfig[@"gaussian_capacity"] stringValue],
         @"optimizer_sh_degree" : [optimizationConfig[@"sh_degree"] stringValue],
         @"optimizer_density_strategy" : optimizationConfig[@"density_strategy"],
-        @"optimizer_precision" : @"fp32",
-        @"optimizer_preset" : preset,
-        @"optimizer_full_image_ssim" : E2ePreset.fullImageSsim ? @"true" : @"false",
-        @"optimizer_mcmc_clone_offset" : [NSString stringWithFormat:@"%g", E2ePreset.mcmcCloneOffset],
-        @"optimizer_mcmc_gradient_sampling" :
-                [NSString stringWithFormat:@"%g", E2ePreset.mcmcGradientSampling],
-        @"optimizer_tile_bin_capacity" : [@(tileBinCapacity) stringValue],
-    };
+    } mutableCopy];
+    if (instant) {
+        [config addEntriesFromDictionary:@{
+            @"optimizer_preset" : @"instantgs",
+            @"optimizer_precision" : @"packed",
+            @"optimizer_pair_capacity" : [optimizationConfig[@"pair_capacity"] stringValue] ?: @"16777216",
+            @"optimizer_strict_raster" : @"true",
+            @"optimizer_ssim_weight" : @"0.65",
+            @"optimizer_compact_box_mult" : @"0.25",
+        }];
+    } else {
+        [config addEntriesFromDictionary:@{
+            @"optimizer_speed_mode" : optimizationConfig[@"speed_mode"] ?: @"fast",
+            @"optimizer_precision" : @"fp32",
+            @"optimizer_preset" : preset,
+            @"optimizer_full_image_ssim" : E2ePreset.fullImageSsim ? @"true" : @"false",
+            @"optimizer_mcmc_clone_offset" : [NSString stringWithFormat:@"%g", E2ePreset.mcmcCloneOffset],
+            @"optimizer_mcmc_gradient_sampling" :
+                    [NSString stringWithFormat:@"%g", E2ePreset.mcmcGradientSampling],
+            @"optimizer_tile_bin_capacity" : [@(tileBinCapacity) stringValue],
+        }];
+    }
+    return config;
+}
+
+NSString* E2eLaunchTrainer(NSDictionary* _Nullable manifest,
+                           NSString* _Nullable requested,
+                           BOOL standardControls, BOOL instantAvailable) {
+    if (requested) return requested.lowercaseString;
+    if (standardControls) return @"cross3dgs";
+    if (manifest) return manifest[@"optimization_config"][@"trainer"] ?: @"cross3dgs";
+    return instantAvailable ? @"instantgs" : @"cross3dgs";
 }
 
 NSDictionary* E2eSfmConfig(NSDictionary* _Nullable config) {
@@ -410,22 +500,6 @@ NSDictionary* E2eSfmConfig(NSDictionary* _Nullable config) {
         @"mapper" : [config[@"mapper"] isEqual:@"global"] ? @"global" : @"incremental",
         @"matching" : [config[@"matching"] isEqual:@"exhaustive"] ? @"exhaustive" : @"sequential",
         @"shared_intrinsics" : @([shared isKindOfClass:NSNumber.class] ? [shared boolValue] : YES),
-    };
-}
-
-NSDictionary* E2eEnvironment(void) {
-    struct utsname name {};
-    uname(&name);
-    NSDictionary* info = NSBundle.mainBundle.infoDictionary;
-    return @{
-        @"manufacturer" : @"Apple",
-        @"model" : UIDevice.currentDevice.model,
-        @"device" : [NSString stringWithUTF8String:name.machine],
-        @"ios_version" : UIDevice.currentDevice.systemVersion,
-        @"kernel" : [NSString stringWithUTF8String:name.version],
-        @"application_id" : NSBundle.mainBundle.bundleIdentifier ?: @"unknown",
-        @"application_version" : info[@"CFBundleShortVersionString"] ?: @"unknown",
-        @"application_build" : info[@"CFBundleVersion"] ?: @"unknown",
     };
 }
 

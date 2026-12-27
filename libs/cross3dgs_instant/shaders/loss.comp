@@ -1,0 +1,256 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Pixel gradients of L = (1 - l)*L1 + l*(1 - SSIM) + l2*L2, averaged over
+// one view. As in InstantGS training/loss.cu, a subgroup streams a vertical
+// strip through two separable 3-tap filters. Four halo lanes/rows give 28
+// output columns with zero padding at the image boundary.
+#ifndef LOSS_ROWS
+#define LOSS_ROWS TILE_H
+#endif
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "storage.glsl"
+#ifndef KERNEL_WIDTH
+#define LOSS_LANES 32u
+#else
+#define LOSS_LANES KERNEL_WIDTH
+#endif
+#define LOSS_COLUMNS (LOSS_LANES - 4u)
+#ifdef TILED_LOSS
+layout(local_size_x = LOSS_LANES, local_size_y = LOSS_ROWS + 4) in;
+#else
+layout(local_size_x = LOSS_LANES) in;
+#endif
+layout(std430, binding = 0) readonly buffer Image { uvec2 q[]; } image;
+layout(std430, binding = 1) readonly buffer Targets { uint v[]; } targets;
+#ifdef MATRIX_BACKWARD
+// Gain-scaled RGB in three halves. The high half stores a raw contributor
+// index in compact mode. Frequency probes use it for the absolute sum.
+layout(std430, binding = 2) writeonly buffer DImage { uvec2 q[]; } dimage;
+#else
+layout(std430, binding = 2) writeonly buffer DImage { vec4 q[]; } dimage;
+#endif
+#ifdef MATRIX_BACKWARD
+layout(std430, binding = 3) buffer Indirect { uint v[]; } indirect;
+#endif
+#ifdef CLEAR_IN_LOSS
+layout(std430, binding = 4) readonly buffer State { uint v[]; } state;
+layout(std430, binding = 5) readonly buffer Flags { uint v[]; } splat_flags;
+LARGE_WRITE(6, Grads, vec4, q, grads)
+#endif
+#include "frame.glsl"
+#include "pack.glsl"
+
+const float kEdge = 0.307801329123;
+const float kRatio = 0.384397341753 / kEdge;
+const float kEdge2 = kEdge * kEdge;
+const float kC1 = 0.01 * 0.01;
+const float kC2 = 0.03 * 0.03;
+
+// Factor out kEdge from each dimension so the rolling window has weights
+// [1, kRatio, 1]. The previous two rows suffice for each vertical pass.
+struct Window {
+    vec3 prev;
+    vec3 partial;
+};
+
+vec3 roll(inout Window w, vec3 v) {
+    vec3 sum = w.partial + v;
+    w.partial = w.prev + kRatio * v;
+    w.prev = v;
+    return sum;
+}
+
+vec3 horizontal(vec3 v, uint lane) {
+    return (v + subgroupShuffle(v, (lane + 2u) & (LOSS_LANES - 1u))) +
+           kRatio * subgroupShuffle(v, (lane + 1u) & (LOSS_LANES - 1u));
+}
+
+vec3 rgb(uvec2 words) {
+    return vec3(unpackHalf2x16(words.x), unpackHalf2x16(words.y).x);
+}
+
+#ifdef CLEAR_IN_LOSS
+#include "clear_gradient.glsl"
+#endif
+
+void ssimDerivatives(vec3 mu1, vec3 mu2, vec3 xx_yy, vec3 xy, bool valid,
+                     out vec3 dmu, out vec3 ds1, out vec3 ds12) {
+    vec3 C = 2.0 * mu1 * mu2 + kC1;
+    vec3 D = 2.0 * (xy - mu1 * mu2) + kC2;
+    vec3 A = mu1 * mu1 + mu2 * mu2 + kC1;
+    vec3 B = (xx_yy - mu1 * mu1) - mu2 * mu2 + kC2;
+    vec3 inv_ab = 1.0 / (A * B);
+    vec3 c_inv_ab = C * inv_ab;
+    vec3 cd_inv_ab2 = c_inv_ab * D * inv_ab;
+    dmu = valid ? mu2 * (D - C) * inv_ab - mu1 * cd_inv_ab2 * (B - A)
+                : vec3(0.0);
+    ds1 = valid ? -cd_inv_ab2 * A : vec3(0.0);
+    ds12 = valid ? c_inv_ab : vec3(0.0);
+}
+
+void storeGradient(uint o, vec3 x, vec3 y, vec3 fm, vec3 fs1, vec3 fs12,
+                   float lambda_dssim, float lambda_l2, float inv_count,
+                   uint tag) {
+    vec3 diff = x - y;
+    vec3 grad = -2.0 * kEdge2 * lambda_dssim * inv_count * (fm + x * fs1 + y * fs12) +
+                (1.0 - lambda_dssim) * inv_count * sign(diff) +
+                2.0 * lambda_l2 * inv_count * diff;
+    float magnitude = abs(grad.r) + abs(grad.g) + abs(grad.b);
+#ifdef MATRIX_BACKWARD
+    uint blue = packPair(vec2(grad.b, magnitude));
+    if ((pc.flags & FRAME_COMPACT_PIXELS) != 0u) {
+        blue = (blue & 65535u) | (tag & 0xffff0000u);
+    }
+    dimage.q[o] = uvec2(packPair(grad.rg), blue);
+#else
+    dimage.q[o] = vec4(grad, magnitude);
+#endif
+}
+
+#ifdef TILED_LOSS
+#include "loss_tile.glsl"
+#endif
+
+void main() {
+#ifdef MATRIX_BACKWARD
+    // This dispatch follows the forward barrier. Publish the queue ends
+    // and the dispatch size, including a possible odd last bucket.
+    if (gl_GlobalInvocationID == uvec3(0u)) {
+        uint n = indirect.v[QUEUE_FULL];
+        for (uint k = 0u; k < TAIL_QUEUES; ++k) {
+            n += indirect.v[QUEUE_COUNTS + k];
+            indirect.v[QUEUE_ENDS + k] = n;
+        }
+        uvec2 groups = dispatchGrid((n + 1u) / 2u);
+        indirect.v[4u * IND_BUCKETS] = groups.x;
+        indirect.v[4u * IND_BUCKETS + 1u] = groups.y;
+        indirect.v[4u * IND_BUCKETS + 3u] = n;
+    }
+#endif
+    uint lane = gl_SubgroupInvocationID;
+    uint view = gl_WorkGroupID.z;
+    uint y0 = gl_WorkGroupID.y * uint(LOSS_ROWS);
+    uint x = gl_WorkGroupID.x * LOSS_COLUMNS + lane - 2u;
+    uint target_base = pc.target_ids[view] * pc.width * pc.height;
+    uint image_base = view * pc.width * pc.height;
+    float lambda_dssim = uintBitsToFloat(pc.aux0);
+    float lambda_l2 = uintBitsToFloat(pc.aux1);
+    float inv_count = 1.0 / (3.0 * float(pc.width) * float(pc.height));
+#ifdef MATRIX_BACKWARD
+    // Same power-of-two gain as raster_backward_matrix.comp and
+    // freq_stats.comp: it keeps the per-pixel values in the FP16 range.
+    inv_count *= exp2(float(max(0, findMSB(pc.width * pc.height) - 8)));
+#endif
+
+#ifdef TILED_LOSS
+    tileLoss(image_base, target_base, lambda_dssim, lambda_l2, inv_count);
+#else
+    uint tag0 = 0u, tag1 = 0u;
+    Window zero = Window(vec3(0.0), vec3(0.0));
+    Window wx = zero, wy = zero, wxx_yy = zero, wxy = zero;
+    Window wm = zero, ws1 = zero, ws12 = zero;
+    vec3 x0 = vec3(0.0), x1 = vec3(0.0);
+    vec3 y_prev = vec3(0.0), y_old = vec3(0.0);
+#ifdef KERNEL_WIDTH
+    [[dont_unroll]]
+#else
+    [[unroll]]
+#endif
+    for (uint row = 0u; row < uint(LOSS_ROWS) + 4u; row++) {
+        uint y = y0 + row - 2u;
+        // Keep the reads unconditional and in bounds, including the
+        // negative halo (unsigned wrap). Zero-pad before the shuffles.
+        bool inside = x < pc.width && y < pc.height;
+        uint pos = min(y * pc.width + x, pc.width * pc.height - 1u);
+        uvec2 im = image.q[image_base + pos];
+        uint gt = targets.v[target_base + pos];
+        if (!inside) {
+            im = uvec2(0u);
+            gt = 0u;
+        }
+        // Shuffle the packed pixels. Only the first 30 lanes supply valid
+        // derivatives, and only the first 28 lanes write gradients.
+        vec3 a = rgb(im);
+        vec3 b = rgb(subgroupShuffle(im, (lane + 1u) & (LOSS_LANES - 1u)));
+        uvec2 right = subgroupShuffle(im, (lane + 2u) & (LOSS_LANES - 1u));
+        vec3 c = rgb(right);
+        vec3 d = unpackUnorm4x8(gt).xyz;
+        vec3 e = unpackUnorm4x8(subgroupShuffle(gt, (lane + 1u) & (LOSS_LANES - 1u))).xyz;
+        vec3 f = unpackUnorm4x8(subgroupShuffle(gt, (lane + 2u) & (LOSS_LANES - 1u))).xyz;
+        vec3 rx = kRatio * b, ry = kRatio * e;
+        vec3 mu1 = kEdge2 * roll(wx, a + c + rx);
+        vec3 mu2 = kEdge2 * roll(wy, d + f + ry);
+        // The denominator only uses the sum of the two second moments.
+        // Linearity lets us carry one fewer rolling window per channel.
+        vec3 xx_yy = kEdge2 * roll(wxx_yy, (a * a + d * d) + (c * c + f * f) +
+                                           (rx * b + ry * e));
+        vec3 xy = kEdge2 * roll(wxy, a * d + c * f + rx * e);
+
+        vec3 dmu, ds1, ds12;
+        ssimDerivatives(mu1, mu2, xx_yy, xy, x + 1u < pc.width && y - 1u < pc.height,
+                        dmu, ds1, ds12);
+        vec3 fm = roll(wm, horizontal(dmu, lane));
+        vec3 fs1 = roll(ws1, horizontal(ds1, lane));
+        vec3 fs12 = roll(ws12, horizontal(ds12, lane));
+
+        // The centre pixel emerges two rows and two lanes after the input.
+        if (lane < LOSS_COLUMNS && row >= 4u && y - 2u < pc.height &&
+            x + 2u < pc.width) {
+            uint o = image_base + (y - 2u) * pc.width + x + 2u;
+            storeGradient(o, x0, y_old, fm, fs1, fs12, lambda_dssim, lambda_l2,
+                          inv_count, tag0);
+        }
+#ifdef MATRIX_BACKWARD
+        tag0 = tag1;
+        tag1 = right.y;
+#endif
+        x0 = x1;
+        x1 = c;
+        y_old = y_prev;
+        y_prev = f;
+    }
+#endif
+#ifdef CLEAR_IN_LOSS
+    // A grid-stride loop clears every visible record in this view once.
+    // The existing barrier publishes both gradients to raster backward.
+    uint n = state.v[ST_N];
+    if (!clearGradientsInLoss(n)) return;
+#ifndef TILED_LOSS
+    if (useVisibilityMasks(n)) {
+        // Each lane fetches one mask. Broadcast them in turn so all
+        // lanes can clear adjacent records without rereading the flags.
+        uint first = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        uint stride = gl_NumWorkGroups.x * gl_NumWorkGroups.y;
+        uint words = visibilityWords(n);
+        uint row = n + view * words;
+        uint j = first + lane * stride;
+        uint bits = j < words ? splat_flags.v[row + j] : 0u;
+        uint span = (words + stride - 1u) / stride;
+        for (uint k = 0u; k < span; ++k) {
+            uint mask = subgroupShuffle(bits, k);
+            if ((mask & (1u << lane)) != 0u) {
+                uint i = 32u * (first + k * stride) + lane;
+                clearGradient(view * n + i);
+            }
+        }
+        return;
+    }
+#endif
+    const uint threads = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+    uint first = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) *
+                 threads + gl_LocalInvocationIndex;
+    uint stride = gl_NumWorkGroups.x * gl_NumWorkGroups.y * threads;
+    for (uint i = first; i < n; i += stride) {
+#ifdef TILED_LOSS
+        if (useVisibilityMasks(n)) {
+            uint mask = splat_flags.v[n + view * visibilityWords(n) + i / 32u];
+            if ((mask & (1u << (i & 31u))) == 0u) continue;
+        } else
+#endif
+        if ((splat_flags.v[i] & (1u << view)) == 0u) continue;
+        clearGradient(view * n + i);
+    }
+#endif
+}

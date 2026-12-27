@@ -1,11 +1,10 @@
 """Train and evaluate scenes on this machine with Cross3DGS, VkSplat, or Brush.
 
-For every scene, method, and seed, trains once with the standard-quality
-settings, scores the held-out views (every eighth image) with
+For every scene, method, and seed, trains once with its selected preset, scores the held-out views (every eighth image) with
 scripts/common_evaluator.py, and finally writes ``summary.json`` with the
 per-run results and the per-scene, per-method medians.
 
-Cross3DGS uses the ``desktop.arguments`` of the preset config. VkSplat and
+Cross3DGS and InstantGS use the ``desktop.arguments`` of the preset config. VkSplat and
 Brush run through scripts/benchmark_vksplat.py and scripts/benchmark_brush.py
 with the same images, split, update count, capacity, SH degree, and SSIM
 weight (see the README for their checkouts).
@@ -14,6 +13,9 @@ Examples:
   # Cross3DGS on bicycle, three seeds
   uv run python scripts/run_desktop.py --scenes bicycle \
       --seeds 20260815 20260816 20260817 --output out/desktop
+
+  # Compare two trainers at their own update budgets
+  uv run python scripts/run_desktop.py --methods cross3dgs instantgs --output out/paired
 
   # The 11-scene comparison with both baselines
   uv run python scripts/run_desktop.py --scenes all \
@@ -34,7 +36,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from evaluation import evaluate_run  # noqa: E402
+from evaluation import (  # noqa: E402
+    check_instant_images, check_instant_report, check_instant_score, evaluate_run,
+)
 from gpu_cooldown import wait_for_cool_gpu  # noqa: E402
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -52,7 +56,7 @@ SCENES = {
     "drjohnson": ("data/deep_blending", "images"),
     "playroom": ("data/deep_blending", "images"),
 }
-METHODS = ("cross3dgs", "vksplat", "brush")
+METHODS = ("cross3dgs", "instantgs", "vksplat", "brush")
 
 
 def default_executable() -> Path:
@@ -95,7 +99,7 @@ def brush_scene(scene: str, root: str, image_dir: str) -> Path:
 def method_command(method: str, args: argparse.Namespace, config: dict, scene: str,
                    root: str, image_dir: str, seed: int, iterations: int,
                    run_dir: Path) -> list[str]:
-    if method == "cross3dgs":
+    if method in ("cross3dgs", "instantgs"):
         values = {"dataset_root": root, "scene": scene, "image_dir": image_dir,
                   "iterations": str(iterations), "seed": str(seed),
                   "output": str(run_dir)}
@@ -139,8 +143,8 @@ def main() -> None:
                         default=REPOSITORY / "configs/standard_quality.json")
     parser.add_argument("--scenes", nargs="+", default=["bicycle"],
                         help=f"scene names, or 'all' for {', '.join(SCENES)}")
-    parser.add_argument("--methods", nargs="+", choices=METHODS, default=["cross3dgs"])
-    parser.add_argument("--seeds", type=int, nargs="+", default=[42])
+    parser.add_argument("--methods", nargs="+", choices=METHODS)
+    parser.add_argument("--seeds", type=int, nargs="+")
     parser.add_argument("--iterations", type=int,
                         help="override the preset's update count (smoke runs)")
     parser.add_argument("--executable", type=Path, default=default_executable(),
@@ -157,9 +161,24 @@ def main() -> None:
                              "(repeatable; recorded in summary.json), e.g. "
                              "--extra-arg=--exact-tile-cull")
     args = parser.parse_args()
+    args.output = args.output.resolve()
+    args.executable = args.executable.resolve()
 
     config = json.loads(args.config.read_text(encoding="utf-8"))
-    iterations = args.iterations or config["iterations"]
+    instant_preset = config.get("trainer") == "instantgs"
+    methods = args.methods or (["instantgs"] if instant_preset else ["cross3dgs"])
+    if instant_preset and methods != ["instantgs"]:
+        parser.error("For a mixed comparison use --methods cross3dgs instantgs with the standard preset")
+    paths = {method: args.config for method in methods}
+    presets = {method: config for method in methods}
+    if "instantgs" in methods and not instant_preset:
+        paths["instantgs"] = REPOSITORY / "configs/instantgs.json"
+        presets["instantgs"] = json.loads(paths["instantgs"].read_text(encoding="utf-8"))
+    default_seed = presets["instantgs"].get("seed", 0) if methods == ["instantgs"] else 42
+    seeds = args.seeds or [default_seed]
+    if args.iterations is not None and args.iterations <= 0:
+        parser.error("--iterations must be positive")
+    budgets = {method: args.iterations or preset["iterations"] for method, preset in presets.items()}
     scenes = list(SCENES) if args.scenes == ["all"] else args.scenes
     unknown = [scene for scene in scenes if scene not in SCENES]
     if unknown:
@@ -169,20 +188,21 @@ def main() -> None:
         if not (REPOSITORY / root / scene / image_dir).is_dir():
             raise SystemExit(f"missing {root}/{scene}/{image_dir}; "
                              "run scripts/download_datasets.py first")
-    if "cross3dgs" in args.methods and not args.executable.is_file():
+    if {"cross3dgs", "instantgs"}.intersection(methods) and not args.executable.is_file():
         raise SystemExit(f"trainer not found: {args.executable}; build it first "
                          "(see README) or pass --executable")
 
     runs = []
     for scene in scenes:
         root, image_dir = SCENES[scene]
-        for method in args.methods:
-            for seed in args.seeds:
+        for method in methods:
+            iterations = budgets[method]
+            for seed in seeds:
                 run_dir = args.output / scene / method / f"seed{seed}"
                 run_dir.mkdir(parents=True, exist_ok=True)
                 if args.cooldown:
                     wait_for_cool_gpu(f"{scene}/{method}/seed{seed}")
-                command = method_command(method, args, config, scene, root, image_dir,
+                command = method_command(method, args, presets[method], scene, root, image_dir,
                                          seed, iterations, run_dir)
                 (run_dir / "command.json").write_text(
                     json.dumps(command, indent=2) + "\n", encoding="utf-8")
@@ -191,6 +211,9 @@ def main() -> None:
                     subprocess.run(command, cwd=REPOSITORY, stdout=log,
                                    stderr=subprocess.STDOUT, check=True)
                 bench = json.loads((run_dir / "bench.json").read_text(encoding="utf-8"))
+                if method == "instantgs":
+                    check_instant_report(bench, updates=iterations, seed=seed)
+                    check_instant_images(run_dir, bench)
                 if method == "cross3dgs" and bench.get("overflow_count", 0) != 0:
                     raise SystemExit(f"{scene} seed {seed}: tile-Gaussian pair "
                                      f"overflow {bench['overflow_count']}")
@@ -200,26 +223,34 @@ def main() -> None:
                 metrics = evaluate_run(run_dir, f"{scene}_{method}_seed{seed}",
                                        lpips=not args.no_lpips, render_dir=render_dir,
                                        render_glob=render_glob,
-                                       dataset=(root, scene, image_dir))
+                                       dataset=None if method == "instantgs" else (root, scene, image_dir))
+                if method == "instantgs":
+                    check_instant_score(bench, metrics)
                 runs.append({"scene": scene, "method": method, "seed": seed,
+                             "iterations": iterations,
                              "train_seconds": train_seconds(method, bench),
+                             # Cross3DGS and InstantGS share this wall-clock interval.
+                             "optimization_loop_wall_seconds": bench.get("optimization_loop_wall_seconds"),
                              **metrics})
                 print(json.dumps(runs[-1], indent=2), flush=True)
 
     medians = []
     for scene in scenes:
-        for method in args.methods:
+        for method in methods:
             cell = [run for run in runs if run["scene"] == scene and run["method"] == method]
             row = {"scene": scene, "method": method}
-            for key in ("train_seconds", "mean_view_psnr", "ssim", "lpips_alex"):
+            for key in ("train_seconds", "optimization_loop_wall_seconds",
+                        "mean_view_psnr", "ssim", "lpips_alex"):
                 values = [run[key] for run in cell if run.get(key) is not None]
                 row[key] = statistics.median(values) if values else None
             medians.append(row)
 
     summary = {
-        "config": str(args.config),
-        "iterations": iterations,
-        "seeds": args.seeds,
+        "config": str(paths[methods[0]]) if len(set(paths.values())) == 1 else None,
+        "config_by_method": {method: str(path) for method, path in paths.items()},
+        "iterations": budgets[methods[0]] if len(set(budgets.values())) == 1 else None,
+        "iterations_by_method": budgets,
+        "seeds": seeds,
         "extra_args": args.extra_arg,
         "host": platform.platform(),
         "generated_utc": datetime.now(timezone.utc).isoformat(),
@@ -233,7 +264,7 @@ def main() -> None:
         def fmt(value, spec):
             return format(value, spec) if value is not None else "-"
         print(f"{row['scene']:<10} {row['method']:<10} "
-              f"{fmt(row['train_seconds'], '9.1f')} {fmt(row['mean_view_psnr'], '7.2f')} "
+              f"{fmt(row['train_seconds'], '9.3f')} {fmt(row['mean_view_psnr'], '7.2f')} "
               f"{fmt(row['ssim'], '6.3f')} {fmt(row['lpips_alex'], '6.3f')}")
 
 

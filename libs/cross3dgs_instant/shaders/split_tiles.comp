@@ -1,0 +1,70 @@
+#version 450
+// Compact a sorted tile into two ordered lists, one per eight columns.
+// Each list fits in the original tile interval. The two radix key buffers
+// are no longer needed after tile_ranges and provide the storage.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+#include "subgroup.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Ranges { uvec2 q[]; } ranges;
+layout(std430, binding = 1) readonly buffer Vals { uint v[]; } vals;
+layout(std430, binding = 2) writeonly buffer SplitRanges { uvec2 q[]; } halves;
+layout(std430, binding = 3) writeonly buffer Left { uint v[]; } left_ids;
+layout(std430, binding = 4) writeonly buffer Right { uint v[]; } right_ids;
+
+const uint kLaneCount = min(32u, WAVE_WIDTH);
+const uint kGroups = 256u / kLaneCount;
+shared uint counts[kGroups];
+
+void main() {
+    uint tile = gl_WorkGroupID.x;
+    uint lane = WORD_LANE;
+    uint group = WORD_INDEX;
+    uvec2 span = ranges.q[tile];
+    uint left = span.x;
+    uint right = span.x;
+    for (uint base = span.x; base < span.y; base += 512u) {
+        // Pack the left and right counts in low and high 16 bits. At
+        // most 512 contributors per scan, so no carry between halves.
+        uint id[2], rank[2];
+        uint total = 0u;
+        [[unroll]] for (uint k = 0u; k < 2u; k++) {
+            uint i = base + kLaneCount * (2u * group + k) + lane;
+            uint value = i < span.y ? vals.v[i] : 0xffffffffu;
+            uint l = waveBallot((value & SKIP_LEFT) == 0u)[WAVE_WORD];
+            uint r = waveBallot((value & SKIP_RIGHT) == 0u)[WAVE_WORD];
+            id[k] = value;
+            rank[k] = total + uint(bitCount(l & gl_SubgroupLtMask[WAVE_WORD])) +
+                      (uint(bitCount(r & gl_SubgroupLtMask[WAVE_WORD])) << 16u);
+            total += uint(bitCount(l)) + (uint(bitCount(r)) << 16u);
+        }
+        if (lane == 0u) counts[group] = total;
+        barrier();
+        uint prior = 0u, sum = 0u;
+        [[unroll]] for (uint i = 0u; i < kGroups; i++) {
+            uint n = counts[i];
+            if (i < group) prior += n;
+            sum += n;
+        }
+        barrier();
+        [[unroll]] for (uint k = 0u; k < 2u; k++) {
+            uint offset = rank[k] + prior;
+            uint splat = id[k] & ~(SKIP_LEFT | SKIP_RIGHT);
+            if ((id[k] & SKIP_LEFT) == 0u) {
+                left_ids.v[left + (offset & 65535u)] = splat;
+            }
+            if ((id[k] & SKIP_RIGHT) == 0u) {
+                right_ids.v[right + (offset >> 16u)] = splat;
+            }
+        }
+        left += sum & 65535u;
+        right += sum >> 16u;
+    }
+    if (gl_LocalInvocationIndex == 0u) {
+        halves.q[2u * tile] = uvec2(span.x, left);
+        halves.q[2u * tile + 1u] = uvec2(span.x, right);
+    }
+}

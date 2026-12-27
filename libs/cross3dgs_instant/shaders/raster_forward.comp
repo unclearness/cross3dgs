@@ -1,0 +1,258 @@
+#version 450
+// A workgroup blends two adjacent pixels per lane in a 16x8 tile.
+// Small matrix draws use one workgroup per 8x8 half, one pixel per
+// lane. Both use identical coordinates relative to the original tile,
+// preserve depth order and test transmittance after every splat.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "common.glsl"
+#include "storage.glsl"
+#include "subgroup.glsl"
+layout(local_size_x = TILE_W / 2, local_size_y = TILE_H) in;
+#ifdef SPLIT_TILE
+layout(std430, binding = 8) readonly buffer Right { uint v[]; } right_ids;
+const uint kPixels = 1u;
+const uint kSides = 2u;
+#else
+const uint kPixels = 2u;
+const uint kSides = 1u;
+#endif
+layout(std430, binding = 0) readonly buffer Ranges { uvec2 q[]; } ranges;
+layout(std430, binding = 1) readonly buffer Vals { uint v[]; } vals;
+LARGE_READ(2, Splats, uvec4, q, splats)
+layout(std430, binding = 3) writeonly buffer Image { uvec2 q[]; } image;
+layout(std430, binding = 4) writeonly buffer PixState { uvec2 q[]; } pix_state;
+CHECKPOINTS_WRITE(5)
+#ifdef MATRIX_BACKWARD
+layout(std430, binding = 6) writeonly buffer BucketDir { uvec4 q[]; } bucket_dir;
+layout(std430, binding = 7) buffer Indirect { uint v[]; } indirect;
+#else
+layout(std430, binding = 6) writeonly buffer BucketDir { uint v[]; } bucket_dir;
+#endif
+#ifdef ORDER_TILES
+layout(std430, binding = 8) readonly buffer Order { uint v[]; } order;
+#endif
+#include "frame.glsl"
+#include "pack.glsl"
+
+// For a fixed row, power = peak - (slope * local_x + bias)^2.
+// Cache the slope with the RGB and share one (bias, peak) per row.
+#ifdef MATRIX_BACKWARD
+const uint kChunkShift = MATRIX_SHIFT;
+#else
+const uint kChunkShift = BUCKET_SHIFT;
+#endif
+const uint kChunk = 1u << kChunkShift;
+shared vec4 s_color[kChunk];
+shared vec2 s_rows[TILE_H * kChunk];
+const uint kThreads = TILE_PIXELS / 2u;
+shared uint s_max[kThreads / WAVE_WIDTH];
+
+void storeCheckpoint(uint slot, uint pixel, float T, vec3 C) {
+    STORE_CHECKPOINT(slot * (TILE_PIXELS / kSides) + pixel,
+                     uvec2(packPair(vec2(T, C.x)), packPair(C.yz)));
+}
+
+#ifdef MATRIX_BACKWARD
+// Pair work of similar length so neither half of a subgroup spends much
+// time waiting. Full buckets grow from the front, and the tail queues
+// grow from the back, each with space for one entry per tile.
+void enqueue(uint begin, uint slot0, uint deepest, uvec3 tile_id, uint format) {
+    uint full = deepest >> MATRIX_SHIFT;
+    uint tail = deepest & (MATRIX_BUCKET - 1u);
+    uint head = 0u, partial = 0u;
+    if (subgroupElect()) {
+        if (full > 0u) head = atomicAdd(indirect.v[QUEUE_FULL], full);
+        if (tail > 0u) {
+            uint q = (MATRIX_BUCKET - 1u - tail) / (MATRIX_BUCKET / TAIL_QUEUES);
+            uint n = atomicAdd(indirect.v[QUEUE_COUNTS + q], 1u);
+            uint tiles = kSides * pc.tiles_x * pc.tiles_y * pc.views;
+            partial = uint(bucket_dir.q.length()) - 1u - q * tiles - n;
+        }
+    }
+    head = subgroupBroadcastFirst(head);
+    partial = subgroupBroadcastFirst(partial);
+    uint origin = tile_id.x | (tile_id.y << 14u) | (tile_id.z << 28u);
+    uint buckets = full + uint(tail != 0u);
+    for (uint b = gl_SubgroupInvocationID; b < buckets; b += WAVE_WIDTH) {
+        uint first = b * MATRIX_BUCKET;
+        uint length = min(deepest - first, MATRIX_BUCKET);
+        bucket_dir.q[b < full ? head + b : partial] =
+                uvec4(begin + first, first, origin, ((slot0 + b) << 8u) | format | length);
+    }
+}
+#endif
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uvec3 tile_id = gl_WorkGroupID;
+#ifdef ORDER_TILES
+    // Interleave cameras at the same rank. Start the longest lists first
+    // and use the original tile coordinates for all memory accesses.
+    uint tiles = pc.tiles_x * pc.tiles_y;
+    uint id = tile_id.z * tiles + tile_id.y * pc.tiles_x + tile_id.x;
+    uint rank = id / pc.views;
+    uint cam = id - rank * pc.views;
+    uint xy = order.v[pc.view_ids[cam] * tiles + rank];
+    tile_id = uvec3(xy & 16383u, xy >> 14u, cam);
+#endif
+    uint view = tile_id.z;
+    uint side = tile_id.x % kSides;
+    uvec2 group = uvec2(tile_id.x / kSides, tile_id.y);
+    uint tile = (view * pc.tiles_y + group.y) * pc.tiles_x + group.x;
+    uvec2 range = ranges.q[kSides * tile + side];
+    uint begin = range.x;
+    uint count = range.y - begin;
+    uvec2 origin = group * uvec2(TILE_W, TILE_H);
+    uint x = side * (TILE_W / 2u) + kPixels * gl_LocalInvocationID.x;
+    uvec2 pixel = origin + uvec2(x, gl_LocalInvocationID.y);
+    vec2 centre = vec2(origin) + vec2(TILE_W / 2, TILE_H / 2);
+    float local_x = float(x) - float(TILE_W / 2);
+    uint row_base = gl_LocalInvocationID.y * kChunk;
+
+    float T[kPixels];
+    vec3 color[kPixels];
+    uint last[kPixels];
+    [[unroll]] for (uint j = 0u; j < kPixels; j++) {
+        T[j] = pixel.x + j < pc.width && pixel.y < pc.height ? 1.0 : 0.0;
+        color[j] = vec3(0.0);
+        last[j] = 0u;
+    }
+    bool done = T[0] == 0.0;
+    bool train = (pc.flags & FRAME_TRAIN) != 0u;
+    // The whole tile must fit. Longer lists keep 32-bit contributor indices.
+    bool compact = (pc.flags & FRAME_COMPACT_PIXELS) != 0u && count < 65536u;
+    float stop_T = kStopTransmittance;
+#ifdef FAST_TRAIN_RASTER
+    // Only training can stop at a residual transmittance of half an
+    // 8-bit level. Evaluation uses the original cutoff throughout.
+    if (train) stop_T = 1.0 / 512.0;
+#endif
+#ifdef MATRIX_BACKWARD
+    // A checkpoint is only read if the next bucket has contributors.
+    // Each 8x8 half gets a separate bank with half as many pixels per slot.
+    // This needs at most floor(count/64) slots, so adjacent tiles can
+    // use the quotient of their starting offsets without extra padding.
+    uint slot0 = (begin >> MATRIX_SHIFT) + side * (pc.pair_cap >> MATRIX_SHIFT);
+#else
+    // Bucket b of this tile owns directory slot `slot0 + b`; the state at the
+    // end of bucket b lives in the same slot.
+    uint slot0 = (begin >> BUCKET_SHIFT) + tile;
+#endif
+
+    for (uint base = 0u; base < count; base += kChunk) {
+        if (train && base != 0u && !done) {
+            uint slot = slot0 + (base >> kChunkShift) - 1u;
+            [[unroll]] for (uint j = 0u; j < kPixels; j++) {
+                storeCheckpoint(slot, kPixels * lid + j, T[j], color[j]);
+            }
+        }
+        // Pad to the unroll width. The scalar path stages 128 records
+        // in two rounds, the matrix path stages 64 in one.
+        for (uint pos = lid; pos < kChunk; pos += kThreads) {
+            uint j = base + pos;
+            if (j >= ((count + 7u) & ~7u)) continue;
+            // Complete the square once per splat. Offsets relative to the
+            // tile centre keep the horizontal evaluation well conditioned.
+            vec4 color_slope = vec4(0.0);
+            vec2 offset = vec2(0.0);
+            float shear = 0.0;
+            float residual = 0.0;
+            float log_opacity = -1e10;
+            if (j < count) {
+#ifdef SPLIT_TILE
+                uint sb = (side == 0u ? vals.v[begin + j] : right_ids.v[begin + j]) * 2u;
+#else
+                uint sb = vals.v[begin + j] * 2u;
+#endif
+                vec4 g = uintBitsToFloat(ROW_AT(splats, sb));
+                uvec4 b = ROW_AT(splats, sb + 1u);
+                vec2 h = uintBitsToFloat(b.xy);
+                float slope = sqrt(g.z);
+                shear = g.w / slope;
+                residual = max(h.x - shear * shear, 0.0);
+                log_opacity = h.y;
+                vec2 d = centre - g.xy;
+                offset = vec2(slope * d.x + shear * d.y, d.y);
+                color_slope = vec4(unpackHalf2x16(b.z),
+                                   unpackHalf2x16(b.w).x, slope);
+            }
+            for (int r = 0; r < TILE_H; r++) {
+                float dr = float(r - TILE_H / 2);
+                float dy = offset.y + dr;
+                s_rows[uint(r) * kChunk + pos] =
+                        vec2(offset.x + shear * dr, log_opacity - residual * dy * dy);
+            }
+            s_color[pos] = color_slope;
+        }
+        barrier();
+        if (!done) {
+            uint chunk = min(kChunk, count - base);
+            // Unroll the powers without coupling adjacent pixels' cutoffs.
+            for (uint k = 0u; k < chunk; k += 8u) {
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    vec4 b = s_color[k + i];
+                    vec2 row = s_rows[row_base + k + i];
+                    [[unroll]] for (uint j = 0u; j < kPixels; j++) {
+                        float u = b.w * (local_x + float(j)) + row.x;
+                        float power = row.y - u * u;
+                        bool live = power >= kMinAlphaLog2 && T[j] > stop_T;
+                        float alpha = live ? exp2(power) : 0.0;
+                        float w = T[j] * alpha;
+                        T[j] -= w;
+                        color[j] += b.xyz * w;
+                        last[j] = live ? base + k + i + 1u : last[j];
+                    }
+                }
+                if (max(T[0], T[kPixels - 1u]) <= stop_T) {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint j = 0u; j < kPixels; j++) {
+        if (pixel.x + j >= pc.width || pixel.y >= pc.height) continue;
+        uint p = (view * pc.height + pixel.y) * pc.width + pixel.x + j;
+        uint rg = packPair(color[j].rg);
+        if (compact) {
+            // The loss only reads RGB. Carry last through its unused high
+            // half and keep the final RGB and T together for backward.
+            // Round T with the same power-of-two scaling as the reverse pass.
+            uint bt = packPair(vec2(color[j].b, T[j] * 128.0));
+            image.q[p] = uvec2(rg, (bt & 65535u) | (last[j] << 16u));
+            pix_state.q[p] = uvec2(rg, bt);
+        } else {
+            image.q[p] = uvec2(rg, packPair(vec2(color[j].b, T[j])));
+            pix_state.q[p] = uvec2(floatBitsToUint(T[j]), last[j]);
+        }
+    }
+    if (train) {
+        uint max_last = subgroupMax(max(last[0], last[kPixels - 1u]));
+#ifdef WIDE_SUBGROUP
+        uint deepest = max_last;
+#else
+        if (subgroupElect()) s_max[gl_SubgroupID] = max_last;
+        barrier();
+        uint deepest = 0u;
+        [[unroll]] for (uint i = 0u; i < kThreads / WAVE_WIDTH; ++i) {
+            deepest = max(deepest, s_max[i]);
+        }
+#endif
+#ifdef MATRIX_BACKWARD
+        if (gl_SubgroupID == 0u && deepest != 0u) {
+            enqueue(begin, slot0, deepest, tile_id,
+                    compact ? PACKED_PIXEL_BIT : 0u);
+        }
+#else
+        uint buckets = (deepest + uint(TILE_PIXELS) - 1u) >> BUCKET_SHIFT;
+        for (uint b = lid; b < buckets; b += kThreads) {
+            bucket_dir.v[slot0 + b] = tile + 1u;
+        }
+#endif
+    }
+}

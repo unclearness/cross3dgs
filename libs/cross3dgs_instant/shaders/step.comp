@@ -1,0 +1,485 @@
+#version 450
+// Fused projection backward + sparse Adam step + densification statistics,
+// one thread per Gaussian.  A Gaussian is stepped when it is visible in at
+// least one view of the batch and received a non-zero gradient.  Its state
+// is four 64-byte rows; each row is loaded once and stored once.
+//
+// The body is instantiated once per SH degree, and the SH coefficients are
+// stepped one at a time by straight-line code, so every row and every
+// per-view term stays in registers instead of thread-local arrays.
+#ifdef STEP_PROJECT
+#ifdef CROSS3DGS_VK14
+#extension GL_EXT_expect_assume : require
+#endif
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
+#include "common.glsl"
+#include "storage.glsl"
+#ifdef STEP_PROJECT
+#include "subgroup.glsl"
+#endif
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer State { uint v[]; } state;
+layout(std430, binding = 1) readonly buffer Cams { float v[]; } cams;
+layout(std430, binding = 2) readonly buffer Hyper { float v[]; } hyper;
+LARGE_RW(3, Geom, vec4, q, geom)
+LARGE_RW(4, Rest, uvec4, q, rest_sh)
+LARGE_RW(5, Mom, uvec4, q, mom)
+LARGE_RW(6, ShM, uvec4, q, shm)
+layout(std430, binding = 7) buffer Stats { uvec4 q[]; } stats;
+// Full records hold mean.xy P Q | R rgb | opacity abs.xy hit.
+// Compact records keep the first two rows and a separate opacity plane.
+LARGE_READ(8, Grads, vec4, q, grads)
+layout(std430, binding = 9) buffer SplatFlags { uint v[]; } splat_flags;
+layout(std430, binding = 10) buffer Ema { vec4 q[]; } ema;
+#include "frame.glsl"
+#define GEOM_VEC4
+#include "projection.glsl"
+#include "sh.glsl"
+#include "codec.glsl"
+
+float h_beta1, h_beta2, h_k, h_eps;
+uint h_seed;
+
+float hy(uint column) {
+    return hyper.v[pc.iteration * HYPER_STRIDE + column];
+}
+
+// Adam move of one geometry element.  Updates the packed moments, returns the
+// move and the normalizer shared with the regularizers.
+float adamMove(inout uint word, uint stream, float g, float step_size,
+               out float inv_denom) {
+    float m = (1.0 - h_beta1) * g + h_beta1 * decodeM16(word & 0xffffu);
+    float root = decodeRoot16(word >> 16u);
+    root = sqrt((1.0 - h_beta2) * g * g + h_beta2 * root * root);
+    word = encodeM16(m) | (encodeRoot16(root, pcg(h_seed + stream)) << 16u);
+    inv_denom = 1.0 / (root * h_k + h_eps);
+    return step_size * m * inv_denom;
+}
+
+float penalty(float gradient, float raw_lr, float inv_denom) {
+    return raw_lr * clamp(gradient * inv_denom, -kPenaltyLimit, kPenaltyLimit);
+}
+
+// Adam move of one RGB coefficient whose second moment is shared.
+vec3 sharedMove(inout uint moment, inout uint root_code, uint random, vec3 g,
+                float step_size) {
+    float root = decodeRoot8(root_code);
+    root = sqrt((1.0 - h_beta2) * (1.0 / 3.0) * dot(g, g) + h_beta2 * root * root);
+    vec3 m = (1.0 - h_beta1) * g + h_beta1 * decodeRgbe(moment);
+    moment = encodeRgbe(m);
+    root_code = encodeRoot8(root, random);
+    return m * (step_size / (root * h_k + h_eps));
+}
+
+void updateGaussian(uint i, const uint rest) {
+    uint n = state.v[ST_N];
+    // A draw that overflowed the pair buffer leaves the parameters untouched.
+#ifdef STEP_PROJECT
+    uint pairs = state.v[ST_PREV_PAIRS];
+#else
+    uint pairs = state.v[ST_PAIRS];
+#endif
+    if (i >= n || pairs > pc.pair_cap) {
+        return;
+    }
+    uint flags = splat_flags.v[i];
+    uint visible = flags & 255u;
+    if (visible == 0u) {
+        return;
+    }
+
+    // Visit the set bits in camera order. Reuse these gradient loads for
+    // densification statistics even when the Adam update will be skipped.
+    bool all_zero = true;
+    bool collect = (pc.flags & FRAME_STATS) != 0u;
+    uvec4 s;
+    float accum = 0.0, accum_abs = 0.0;
+    if (collect) {
+        s = stats.q[i];
+        accum = uintBitsToFloat(s.x);
+        accum_abs = uintBitsToFloat(s.y);
+    }
+
+    h_beta1 = hy(HY_BETA1);
+    h_beta2 = hy(HY_BETA2);
+    h_k = hy(HY_K);
+    h_eps = hy(HY_EPS);
+    h_seed = pcg(i + pcg(pc.iteration));
+    bool ema_on = (pc.flags & FRAME_EMA) != 0u;
+    float ema_weight = hy(HY_EMA_WEIGHT);
+    float inv_denom;
+
+    vec4 row0 = ROW_AT(geom, 4u * i);
+    float opacity_raw = row0.w;
+    float p = sigmoid(opacity_raw);
+    float entropy = 0.0;
+    bool entropy_applies = false;
+    float entropy_weight = hy(HY_ENTROPY);
+    if (entropy_weight != 0.0) {
+        float inverse_counts = 0.0;
+        for (uint v = 0u; v < pc.views; v++) {
+            uint count = state.v[ST_VISIBLE + v];
+            if ((visible & (1u << v)) != 0u && count != 0u) {
+                inverse_counts += 1.0 / float(count);
+            }
+        }
+        if (inverse_counts > 0.0 && p > kEntropyCutoff &&
+            p < 1.0 - kEntropyCutoff) {
+            entropy_applies = true;
+            entropy = entropy_weight * inverse_counts *
+                      (p * (1.0 - p) * -opacity_raw);
+        }
+    }
+    vec4 row1 = ROW_AT(geom, 4u * i + 1u);
+    vec4 row2 = ROW_AT(geom, 4u * i + 2u);
+    Gaussian g = makeGaussian(row0, row1, row2);
+    vec2 size = vec2(float(pc.width), float(pc.height));
+    // Direction, masked colour gradient and 1/distance of each view.  Views
+    // 0..3 are copied into registers below; batches above four views keep
+    // the rest in these arrays.
+    uint sh_views = min(pc.views, uint(SH_VIEW_SLOTS));
+    vec3 view_dir[SH_VIEW_SLOTS];
+    vec3 view_rgb[SH_VIEW_SLOTS];
+    float view_inv[SH_VIEW_SLOTS];
+    for (uint v = 0u; v < uint(SH_VIEW_SLOTS); v++) {
+        view_dir[v] = vec3(0.0);
+        view_rgb[v] = vec3(0.0);
+        view_inv[v] = 0.0;
+    }
+
+    vec3 mean_grad = vec3(0.0);
+    vec3 axis_grad0 = vec3(0.0);  // dL/d(scaled principal axis)
+    vec3 axis_grad1 = vec3(0.0);
+    vec3 axis_grad2 = vec3(0.0);
+    vec3 dc_grad = vec3(0.0);
+    float opacity_grad = 0.0;
+    for (uint rem = visible; rem != 0u; rem &= rem - 1u) {
+        uint v = uint(findLSB(rem));
+        uint splat = v * n + i;
+        uint rq = gradRow(splat);
+        vec4 record0 = ROW_AT(grads, rq);
+        vec4 record1 = ROW_AT(grads, rq + 1u);
+        uint oa = opacityBase(GRAD_CAPACITY(q, 3u)) + splat;
+        vec4 record2 = compactGrads()
+                ? vec4(ROW_AT(grads, oa >> 2u)[oa & 3u], 0.0, 0.0, 0.0)
+                : ROW_AT(grads, rq + 2u);
+        if (collect) {
+            accum += length(record0.xy);
+            accum_abs += length(record2.yz);
+            s.z++;
+        }
+        all_zero = all_zero && record0 == vec4(0.0) && record1 == vec4(0.0) &&
+                   record2.x == 0.0;
+
+#ifdef STEP_PROJECT
+        // The local copy of the frame carries the preceding view IDs.
+        Camera cam = loadCamera(pc.target_ids[v]);
+#else
+        Camera cam = loadCamera(pc.view_ids[v]);
+#endif
+        Projection pr = projectGaussian(cam, g, size);
+        vec2 g2d = record0.xy;
+        float P = record0.z;
+        float Q = record0.w;
+        float R = record1.x;
+        vec3 d_rgb = record1.yzw;
+        opacity_grad += record2.x;
+
+        // Conic -> filtered covariance -> unfiltered covariance factors.
+        float a = pr.cov.x + kFilterVariance;
+        float b = pr.cov.y;
+        float c = pr.cov.z + kFilterVariance;
+        float det = a * c - b * b;
+        float denom2inv = 1.0 / (det * det + 1e-7);
+        float dL_da = (-c * c * P + b * c * Q - b * b * R) * denom2inv;
+        float dL_dc = (-a * a * R + a * b * Q - b * b * P) * denom2inv;
+        float dL_db = (2.0 * b * c * P - (det + 2.0 * b * b) * Q +
+                       2.0 * a * b * R) * denom2inv;
+        vec3 du0 = 2.0 * dL_da * pr.u0 + dL_db * pr.u1;
+        vec3 du1 = 2.0 * dL_dc * pr.u1 + dL_db * pr.u0;
+        axis_grad0 += du0.x * pr.T0 + du1.x * pr.T1;
+        axis_grad1 += du0.y * pr.T0 + du1.y * pr.T1;
+        axis_grad2 += du0.z * pr.T0 + du1.z * pr.T1;
+
+        // Mean: through the pixel position and through the Jacobian.
+        vec3 depth_axis = scaledLocal(g, cam.r2);
+        float dL_dJ02 = dot(depth_axis, du0);
+        float dL_dJ12 = dot(depth_axis, du1);
+#ifdef OFFSET_PRINCIPAL_POINT
+        vec2 clamped = clamp(pr.ratio, cam.guard_min, cam.guard_max);
+        float mask_x = clamped.x == pr.ratio.x ? 1.0 : 0.0;
+        float mask_y = clamped.y == pr.ratio.y ? 1.0 : 0.0;
+#else
+        vec2 lim = kFrustumGuard * vec2(cam.tanx, cam.tany);
+        float mask_x = abs(pr.ratio.x) > lim.x ? 0.0 : 1.0;
+        float mask_y = abs(pr.ratio.y) > lim.y ? 0.0 : 1.0;
+#endif
+        float inv_z2 = pr.inv_z * pr.inv_z;
+        float dL_dtx = mask_x * -pr.focal.x * inv_z2 * dL_dJ02 +
+                       g2d.x / cam.tanx * pr.inv_z;
+        float dL_dty = mask_y * -pr.focal.y * inv_z2 * dL_dJ12 +
+                       g2d.y / cam.tany * pr.inv_z;
+        // Along a camera ray the projected mean is fixed and the unfiltered
+        // covariance scales as z^-2.
+        float radial = pr.cov.x * dL_da + pr.cov.y * dL_db + pr.cov.z * dL_dc;
+        float dL_dtz = -2.0 * pr.inv_z * radial -
+                       (pr.ratio.x * dL_dtx + pr.ratio.y * dL_dty);
+        mean_grad += cam.r0 * dL_dtx + cam.r1 * dL_dty + cam.r2 * dL_dtz;
+
+        // Colour: clamped channels pass no gradient.
+        uint clamp_bits = flags >> (8u + 3u * v);
+        d_rgb *= vec3((clamp_bits & 1u) != 0u ? 0.0 : 1.0,
+                      (clamp_bits & 2u) != 0u ? 0.0 : 1.0,
+                      (clamp_bits & 4u) != 0u ? 0.0 : 1.0);
+        dc_grad += kShC0 * d_rgb;
+        if (rest != 0u) {
+            vec3 delta = g.p - cam.pos;
+            float inv_len = inversesqrt(dot(delta, delta));
+#if defined(FIXED_VIEW_SLOTS) && SH_VIEW_SLOTS == 4
+            // On narrow SIMD kernels a variable subscript can spill
+            // all four directions and RGB gradients to private memory.
+#define CACHE_VIEW(slot)                            \
+            if (v == slot) {                        \
+                view_dir[slot] = delta * inv_len;   \
+                view_rgb[slot] = d_rgb;             \
+                view_inv[slot] = inv_len;           \
+            }
+            CACHE_VIEW(0u)
+            CACHE_VIEW(1u)
+            CACHE_VIEW(2u)
+            CACHE_VIEW(3u)
+#undef CACHE_VIEW
+#else
+            view_dir[v] = delta * inv_len;
+            view_rgb[v] = d_rgb;
+            view_inv[v] = inv_len;
+#endif
+        }
+    }
+
+    if (collect) {
+        stats.q[i] = uvec4(floatBitsToUint(accum), floatBitsToUint(accum_abs),
+                           s.z, s.w | 1u);
+    }
+
+    if (all_zero) {
+        if (entropy_applies) {
+            // Opacity alone: an Adam step without gradient plus the penalty.
+            uvec4 m0 = ROW_AT(mom, 4u * i);
+            float value = opacity_raw - adamMove(m0.w, 3u, 0.0,
+                                                 hy(HY_OPACITY_STEP), inv_denom);
+            value -= penalty(entropy, hy(HY_OPACITY_LR), inv_denom);
+            WRITE_ROW(mom, 4u * i, m0);
+            WRITE_ROW(geom, 4u * i, vec4(row0.xyz, value));
+            if (ema_on) {
+                ema.q[i].x -= (value - opacity_raw) * ema_weight;
+            }
+        }
+        return;
+    }
+
+    vec4 row3 = ROW_AT(geom, 4u * i + 3u);
+    // Request the optimizer rows only for the points with gradients.
+    // Moments contain the geometry words followed by the 16 SH root bytes.
+    uvec4 m0 = ROW_AT(mom, 4u * i);
+    uvec4 m1 = ROW_AT(mom, 4u * i + 1u);
+    uvec4 m2 = ROW_AT(mom, 4u * i + 2u);
+    uvec4 roots = ROW_AT(mom, 4u * i + 3u);
+    uint rest_rows = (rest + 3u) >> 2u;
+    uint shm_rows = (rest + 4u) >> 2u;
+    uvec4 rr0 = uvec4(0u), rr1 = uvec4(0u), rr2 = uvec4(0u), rr3 = uvec4(0u);
+    uvec4 sm0 = ROW_AT(shm, 4u * i);
+    uvec4 sm1 = uvec4(0u), sm2 = uvec4(0u), sm3 = uvec4(0u);
+    if (rest_rows > 0u) { rr0 = ROW_AT(rest_sh, 4u * i); }
+    if (rest_rows > 1u) { rr1 = ROW_AT(rest_sh, 4u * i + 1u); }
+    if (rest_rows > 2u) { rr2 = ROW_AT(rest_sh, 4u * i + 2u); }
+    if (rest_rows > 3u) { rr3 = ROW_AT(rest_sh, 4u * i + 3u); }
+    if (shm_rows > 1u) { sm1 = ROW_AT(shm, 4u * i + 1u); }
+    if (shm_rows > 2u) { sm2 = ROW_AT(shm, 4u * i + 2u); }
+    if (shm_rows > 3u) { sm3 = ROW_AT(shm, 4u * i + 3u); }
+
+    // Log-scale and quaternion gradients from the scaled-axis gradients.
+    vec3 scale_grad = g.scale * vec3(dot(g.c0, axis_grad0),
+                                     dot(g.c1, axis_grad1),
+                                     dot(g.c2, axis_grad2));
+    vec3 G0 = g.scale.x * axis_grad0;
+    vec3 G1 = g.scale.y * axis_grad1;
+    vec3 G2 = g.scale.z * axis_grad2;
+    float qw = g.q.x, qx = g.q.y, qy = g.q.z, qz = g.q.w;
+    vec4 q_grad = 2.0 * vec4(
+            qz * G0.y - qy * G0.z - qz * G1.x + qx * G1.z + qy * G2.x -
+                    qx * G2.y,
+            qy * G0.y + qz * G0.z + qy * G1.x - 2.0 * qx * G1.y + qw * G1.z +
+                    qz * G2.x - qw * G2.y - 2.0 * qx * G2.z,
+            -2.0 * qy * G0.x + qx * G0.y - qw * G0.z + qx * G1.x + qz * G1.z +
+                    qw * G2.x + qz * G2.y - 2.0 * qy * G2.z,
+            -2.0 * qz * G0.x + qw * G0.y + qx * G0.z - qw * G1.x -
+                    2.0 * qz * G1.y + qy * G1.z + qx * G2.x + qy * G2.y);
+    float g_dot_q = g.q_clamped ? 0.0 : dot(q_grad, g.q);
+    vec4 rotation_grad = (q_grad - g.q * g_dot_q) * g.inv_norm;
+
+    // Scale and rotation are fully determined by projection. Commit these
+    // rows before the SH loop, where only the position gradient still
+    // receives contributions from the viewing directions. Preserve the
+    // original scale for the regularizer and the EMA residual.
+    vec3 old_scale = row1.xyz;
+    float scale_step = hy(HY_SCALE_STEP);
+    float scale_reg = hy(HY_SCALE_REG);
+    float scale_lr = hy(HY_SCALE_LR);
+    for (uint k = 0u; k < 3u; k++) {
+        row1[k] -= adamMove(m1[k], 4u + k, scale_grad[k], scale_step,
+                            inv_denom);
+        if (scale_reg != 0.0) {
+            row1[k] -= penalty(scale_reg * g.scale[k], scale_lr, inv_denom);
+        }
+    }
+    // Rotation.
+    float rotation_step = hy(HY_ROTATION_STEP);
+    for (uint k = 0u; k < 4u; k++) {
+        row2[k] -= adamMove(m2[k], 8u + k, rotation_grad[k], rotation_step,
+                            inv_denom);
+    }
+    WRITE_ROW(geom, 4u * i + 1u, row1);
+    WRITE_ROW(mom, 4u * i + 1u, m1);
+    WRITE_ROW(geom, 4u * i + 2u, row2);
+    WRITE_ROW(mom, 4u * i + 2u, m2);
+
+    // The DC coefficient owns only the low byte of roots.x.
+    uint random;
+    uint root_code = roots.x & 0xffu;
+    random = pcg(h_seed + 16u);
+    row3.xyz -= sharedMove(sm0.x, root_code, random >> 12u, dc_grad,
+                           hy(HY_DC_STEP));
+    roots.x = (roots.x & 0xffffff00u) | root_code;
+    WRITE_ROW(geom, 4u * i + 3u, row3);
+
+    // SH rest, one coefficient at a time: its gradient over the views, the
+    // direction gradient it sends to the mean, and its Adam step.
+    if (rest != 0u) {
+        float sh_step = hy(HY_SH_STEP);
+        vec3 a0 = view_dir[0], a1 = view_dir[1], a2 = view_dir[2];
+        vec3 a3 = view_dir[3];
+        vec3 c0 = view_rgb[0], c1 = view_rgb[1], c2 = view_rgb[2];
+        vec3 c3 = view_rgb[3];
+        vec3 d0 = vec3(0.0), d1 = vec3(0.0), d2 = vec3(0.0), d3 = vec3(0.0);
+        vec3 view_ddir[SH_VIEW_SLOTS];
+        for (uint v = 4u; v < uint(SH_VIEW_SLOTS); v++) {
+            view_ddir[v] = vec3(0.0);
+        }
+#define SH_COEFFICIENT(K, VALUE_ROW, MOMENT_ROW, ROOT_WORD, ROOT_SHIFT)      \
+        if (rest > uint(K)) {                                                \
+            vec3 value = decodeSh(VALUE_ROW);                                \
+            vec3 grad = shBasisAt(a0, K) * c0 + shBasisAt(a1, K) * c1 +      \
+                        shBasisAt(a2, K) * c2 + shBasisAt(a3, K) * c3;       \
+            d0 += shBasisGrad(a0, K) * dot(value, c0);                       \
+            d1 += shBasisGrad(a1, K) * dot(value, c1);                       \
+            d2 += shBasisGrad(a2, K) * dot(value, c2);                       \
+            d3 += shBasisGrad(a3, K) * dot(value, c3);                       \
+            for (uint v = 4u; v < sh_views; v++) {                           \
+                grad += shBasisAt(view_dir[v], K) * view_rgb[v];             \
+                view_ddir[v] += shBasisGrad(view_dir[v], K) *                \
+                                dot(value, view_rgb[v]);                     \
+            }                                                                \
+            uint code = (ROOT_WORD >> ROOT_SHIFT) & 0xffu;                   \
+            random = pcg(h_seed + 17u + uint(K));                            \
+            value -= sharedMove(MOMENT_ROW, code, random >> 12u, grad,       \
+                                sh_step);                                    \
+            ROOT_WORD = (ROOT_WORD & ~(0xffu << ROOT_SHIFT)) |               \
+                        (code << ROOT_SHIFT);                                \
+            VALUE_ROW = encodeSh(value, pcg(random));                        \
+        }
+        SH_COEFFICIENT(0, rr0.x, sm0.y, roots.x, 8u)
+        SH_COEFFICIENT(1, rr0.y, sm0.z, roots.x, 16u)
+        SH_COEFFICIENT(2, rr0.z, sm0.w, roots.x, 24u)
+        SH_COEFFICIENT(3, rr0.w, sm1.x, roots.y, 0u)
+        SH_COEFFICIENT(4, rr1.x, sm1.y, roots.y, 8u)
+        SH_COEFFICIENT(5, rr1.y, sm1.z, roots.y, 16u)
+        SH_COEFFICIENT(6, rr1.z, sm1.w, roots.y, 24u)
+        SH_COEFFICIENT(7, rr1.w, sm2.x, roots.z, 0u)
+        SH_COEFFICIENT(8, rr2.x, sm2.y, roots.z, 8u)
+        SH_COEFFICIENT(9, rr2.y, sm2.z, roots.z, 16u)
+        SH_COEFFICIENT(10, rr2.z, sm2.w, roots.z, 24u)
+        SH_COEFFICIENT(11, rr2.w, sm3.x, roots.w, 0u)
+        SH_COEFFICIENT(12, rr3.x, sm3.y, roots.w, 8u)
+        SH_COEFFICIENT(13, rr3.y, sm3.z, roots.w, 16u)
+        SH_COEFFICIENT(14, rr3.z, sm3.w, roots.w, 24u)
+#undef SH_COEFFICIENT
+        mean_grad += (d0 - a0 * dot(a0, d0)) * view_inv[0] +
+                     (d1 - a1 * dot(a1, d1)) * view_inv[1] +
+                     (d2 - a2 * dot(a2, d2)) * view_inv[2] +
+                     (d3 - a3 * dot(a3, d3)) * view_inv[3];
+        for (uint v = 4u; v < sh_views; v++) {
+            vec3 dir = view_dir[v];
+            mean_grad += (view_ddir[v] - dir * dot(dir, view_ddir[v])) *
+                         view_inv[v];
+        }
+    }
+
+    // Position.
+    float xyz_step = hy(HY_XYZ_STEP);
+    for (uint k = 0u; k < 3u; k++) {
+        row0[k] -= adamMove(m0[k], k, mean_grad[k], xyz_step, inv_denom);
+    }
+    // Opacity, with the entropy regularizer.
+    row0.w -= adamMove(m0.w, 3u, opacity_grad * p * (1.0 - p),
+                       hy(HY_OPACITY_STEP), inv_denom);
+    if (entropy != 0.0) {
+        row0.w -= penalty(entropy, hy(HY_OPACITY_LR), inv_denom);
+    }
+
+    WRITE_ROW(geom, 4u * i, row0);
+    WRITE_ROW(mom, 4u * i, m0);
+    WRITE_ROW(mom, 4u * i + 3u, roots);
+    WRITE_ROW(shm, 4u * i, sm0);
+    if (shm_rows > 1u) { WRITE_ROW(shm, 4u * i + 1u, sm1); }
+    if (shm_rows > 2u) { WRITE_ROW(shm, 4u * i + 2u, sm2); }
+    if (shm_rows > 3u) { WRITE_ROW(shm, 4u * i + 3u, sm3); }
+    if (rest_rows > 0u) { WRITE_ROW(rest_sh, 4u * i, rr0); }
+    if (rest_rows > 1u) { WRITE_ROW(rest_sh, 4u * i + 1u, rr1); }
+    if (rest_rows > 2u) { WRITE_ROW(rest_sh, 4u * i + 2u, rr2); }
+    if (rest_rows > 3u) { WRITE_ROW(rest_sh, 4u * i + 3u, rr3); }
+    if (ema_on) {
+        ema.q[i] -= vec4(row0.w - opacity_raw, row1.xyz - old_scale) *
+                    ema_weight;
+    }
+}
+
+#ifdef STEP_PROJECT
+LARGE_WRITE(11, Splats, uvec4, q, splats)
+layout(std430, binding = 12) writeonly buffer Keys { uint v[]; } keys;
+layout(std430, binding = 13) writeonly buffer Vals { uint v[]; } vals;
+layout(std430, binding = 14) writeonly buffer Large { uint v[]; } large;
+#include "project.glsl"
+
+void main() {
+#ifdef CROSS3DGS_VK14
+    // prepareStepProjection only combines degree-three draws with the
+    // same number of views, no statistics, probes or entropy. recordTrainStep
+    // selects compact gradients for both draws under these conditions.
+#ifdef STEP_PROJECT_VIEWS
+    assumeEXT(pc.views > 0u && pc.views == STEP_PROJECT_VIEWS);
+#endif
+    assumeEXT((pc.flags & (FRAME_STATS | FRAME_FREQ | FRAME_ENTROPY)) == 0u);
+    assumeEXT(compactGrads());
+#endif
+    uint index = projectionIndex();
+    if (index >= state.v[ST_N]) return;
+    // The same invocation owns geometry, SH and flags for both draws.
+    // Even an invisible or unchanged Gaussian must be projected again.
+    updateGaussian(index, 15u);
+    projectBatch(index);
+}
+#else
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    switch (pc.sh_degree) {
+        case 0u: updateGaussian(i, 0u); break;
+        case 1u: updateGaussian(i, 3u); break;
+        case 2u: updateGaussian(i, 8u); break;
+        default: updateGaussian(i, 15u); break;
+    }
+}
+#endif

@@ -7,8 +7,8 @@
 namespace cross3dgs {
 
 // User-facing speed/quality trade-off. Each mode is a fixed bundle of the
-// speedups surveyed in docs/perf_survey_experiment_log.md; the table below is
-// the single definition shared by the desktop CLI, Android and iOS.
+// options described in docs/speedup.md. The desktop CLI, Android and iOS
+// share the definitions below.
 //
 //   quality  exact changes only: render and gradients unchanged
 //            (exact tile cull; chunked raster backward where the ledger

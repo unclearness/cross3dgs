@@ -270,6 +270,11 @@ struct GaussianForwardConfig {
     // per-pass host timings are recorded. Adds submit overhead per pass;
     // never use for time-to-quality measurements.
     bool fenced_per_pass_timing = false;
+
+    // Forward-only playback of a normalized InstantGS model. Zero keeps
+    // the standard renderer. A positive scale converts its near plane
+    // from raw COLMAP units to the viewer's world coordinates.
+    float instantgs_world_scale = 0.0f;
 };
 
 

@@ -99,6 +99,44 @@ if(MSVC)
 endif()
 add_test(NAME Cross3dgs.RadixSort COMMAND cross_3dgs_radix_test)
 
+add_executable(cross_3dgs_instant_test gpu/test_instant_kernels.cpp)
+add_executable(cross_3dgs_instant_schedule_test cpu/test_instant_schedule.cpp)
+add_executable(cross_3dgs_instant_io_test cpu/test_instant_io.cpp)
+add_executable(cross_3dgs_instant_mobile_test
+    gpu/test_instant_mobile.cpp
+    ../ios/e2e/app/E2eEngine.cpp
+    ../android/app/src/main/cpp/device_caps.cpp)
+target_compile_definitions(cross_3dgs_instant_mobile_test PRIVATE CROSS_3DGS_WITH_INSTANTGS=1)
+target_include_directories(cross_3dgs_instant_mobile_test PRIVATE ../ios/e2e/app)
+target_link_libraries(cross_3dgs_instant_mobile_test PRIVATE spdlog::spdlog)
+foreach(_target IN ITEMS cross_3dgs_instant_test cross_3dgs_instant_schedule_test
+                         cross_3dgs_instant_io_test cross_3dgs_instant_mobile_test)
+    target_include_directories(${_target} PRIVATE ../libs/cross3dgs_instant/src)
+    target_link_libraries(${_target} PRIVATE cross3dgs_instant)
+    if(MSVC)
+        target_compile_options(${_target} PRIVATE /W4 /permissive- /utf-8)
+    endif()
+endforeach()
+add_test(NAME Cross3dgs.InstantKernels COMMAND cross_3dgs_instant_test
+    "${CMAKE_SOURCE_DIR}/libs/cross3dgs_instant/shaders")
+set_tests_properties(Cross3dgs.InstantKernels PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME Cross3dgs.InstantSchedule COMMAND cross_3dgs_instant_schedule_test)
+add_test(NAME Cross3dgs.InstantIO COMMAND cross_3dgs_instant_io_test)
+add_test(NAME Cross3dgs.InstantMobile COMMAND cross_3dgs_instant_mobile_test)
+set_tests_properties(Cross3dgs.InstantMobile PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    add_executable(cross_3dgs_ios_replay_test
+        cpu/test_ios_replay.mm
+        ../ios/e2e/app/E2eProject.mm
+        ../ios/e2e/app/E2ePipeline.cpp)
+    set_target_properties(cross_3dgs_ios_replay_test PROPERTIES OBJCXX_STANDARD 20)
+    target_compile_options(cross_3dgs_ios_replay_test PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
+    target_include_directories(cross_3dgs_ios_replay_test PRIVATE ../ios/e2e/app)
+    target_link_libraries(cross_3dgs_ios_replay_test PRIVATE "-framework Foundation")
+    add_test(NAME Cross3dgs.IOSReplay COMMAND cross_3dgs_ios_replay_test)
+endif()
+
 add_executable(cross_3dgs_buffer_zero_init_test gpu/test_buffer_zero_init.cpp)
 target_link_libraries(cross_3dgs_buffer_zero_init_test PRIVATE cross3dgs)
 if(MSVC)

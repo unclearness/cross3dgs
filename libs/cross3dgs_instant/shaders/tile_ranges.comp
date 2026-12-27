@@ -1,0 +1,152 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// The three global radix passes have sorted the upper 24 bits. Finish the
+// low depth byte within each equal-prefix run while extracting tile ranges.
+// As in InstantGS binning.cu, ballots compare all 32 candidate depths with
+// each lane's key. Equal keys retain their input order.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer State { uint v[]; } state;
+layout(std430, binding = 1) readonly buffer Keys { uint v[]; } keys;
+layout(std430, binding = 2) writeonly buffer Ranges { uint v[]; } ranges;
+layout(push_constant) uniform Params { uint depth_bits; uint tile_count; } pc;
+
+#if defined(WIDE_SUBGROUP) || defined(NATIVE_16)
+// The scatter finishes all four digits globally. No neighbour
+// ballots or per-run synchronization are needed to extract the ranges.
+void main() {
+    uint i = linearGroup() * 256u + gl_LocalInvocationIndex;
+    uint count = state.v[ST_SORT_COUNT];
+    if (i >= count) return;
+    uint tile = keys.v[i] >> pc.depth_bits;
+    if (tile >= pc.tile_count) return;
+    if (i == 0u || (keys.v[i - 1u] >> pc.depth_bits) != tile) ranges.v[2u * tile] = i;
+    if (i + 1u == count || (keys.v[i + 1u] >> pc.depth_bits) != tile) {
+        ranges.v[2u * tile + 1u] = i + 1u;
+    }
+}
+#else
+layout(std430, binding = 3) readonly buffer Values { uint v[]; } vals;
+layout(std430, binding = 4) writeonly buffer Sorted { uint v[]; } sorted;
+
+uint below(uint key, uint candidate, uint earlier) {
+    // Compare from LSB up, replacing the order at every differing bit.
+    uint result = earlier;
+    [[unroll]] for (uint bit = 0u; bit < 8u; bit++) {
+        uint ones = subgroupBallot((candidate & (1u << bit)) != 0u).x;
+        uint bit_mask = 0u - ((key >> bit) & 1u);
+        result = (result & ~(bit_mask ^ ones)) | (bit_mask & ~ones);
+    }
+    return result;
+}
+
+// A nearly coplanar layer can contain arbitrarily many splats. Limit
+// neighbour reads and use a linear counting sort for runs above 256.
+// Only the subgroup containing the head processes such a run.
+shared uint bins[8 * 256];
+
+void longRun(uint start, uint count) {
+    uint lane = gl_SubgroupInvocationID;
+    uint row = gl_SubgroupID * 256u;
+    uint prefix = keys.v[start] >> 8u;
+    uint lo = start + 257u, hi = count;
+    while (lo < hi) {
+        uint mid = lo + (hi - lo) / 2u;
+        if ((keys.v[mid] >> 8u) == prefix) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    [[unroll]] for (uint i = lane; i < 256u; i += 32u) {
+        bins[row + i] = 0u;
+    }
+    subgroupBarrier();
+    for (uint i = start + lane; i < lo; i += 32u) {
+        atomicAdd(bins[row + (keys.v[i] & 255u)], 1u);
+    }
+    subgroupBarrier();
+    uint sum = start;
+    [[unroll]] for (uint i = 0u; i < 256u; i += 32u) {
+        uint n = bins[row + i + lane];
+        bins[row + i + lane] = sum + subgroupExclusiveAdd(n);
+        sum += subgroupAdd(n);
+    }
+    subgroupBarrier();
+    for (uint base = start; base < lo; base += 32u) {
+        uint i = base + lane;
+        uint digit = i < lo ? keys.v[i] & 255u : 0u;
+        uint peers = subgroupBallot(i < lo).x;
+        [[unroll]] for (uint bit = 0u; bit < 8u; bit++) {
+            uint ones = subgroupBallot((digit & (1u << bit)) != 0u).x;
+            peers &= ones ^ (((digit >> bit) & 1u) - 1u);
+        }
+        uint rank = bitCount(peers & gl_SubgroupLtMask.x);
+        uint offset = 0u;
+        if (i < lo && rank == 0u) {
+            offset = atomicAdd(bins[row + digit], bitCount(peers));
+        }
+        subgroupBarrier();
+        uint out_index = subgroupShuffle(offset, findLSB(peers | gl_SubgroupEqMask.x));
+        if (i < lo) sorted.v[out_index + rank] = vals.v[i];
+    }
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint base = linearGroup() * 256u + gl_SubgroupID * 32u;
+    uint i = base + lane;
+    uint count = state.v[ST_SORT_COUNT];
+    uint key = i < count ? keys.v[i] : 0xffffffffu;
+    uint id = i < count ? vals.v[i] : 0u;
+    uint prev = i > 0u && i < count ? keys.v[i - 1u] : 0xffffffffu;
+    uint next = i + 1u < count ? keys.v[i + 1u] : 0xffffffffu;
+    uint tile = key >> pc.depth_bits;
+    bool valid = i < count && tile < pc.tile_count;
+    if (valid) {
+        if (i == 0u || (prev >> pc.depth_bits) != tile) ranges.v[2u * tile] = i;
+        if (i + 1u == count || (next >> pc.depth_bits) != tile) ranges.v[2u * tile + 1u] = i + 1u;
+    }
+
+    uint prefix = key >> 8u;
+    bool begin = !valid || i == 0u || (prev >> 8u) != prefix;
+    bool end = !valid || i + 1u == count || (next >> 8u) != prefix;
+    uint heads = subgroupBallot(begin).x;
+    uint first = uint(findMSB((heads | 1u) & gl_SubgroupLeMask.x));
+    uint after = heads & gl_SubgroupGtMask.x;
+    uint run = ((after & -after) - 1u) & (0xffffffffu << first);
+    uint place = base + first + bitCount(run & below(key, key, gl_SubgroupLtMask.x));
+    uint length = bitCount(run);
+
+    if ((heads & 1u) == 0u) {
+        uint ref = subgroupShuffle(prefix, 0u);
+        for (uint d = 32u; d <= 256u && d <= base; d += 32u) {
+            uint q = keys.v[base - d + lane];
+            uint same = subgroupBallot((q >> 8u) == ref).x;
+            uint mask = first == 0u ? same : 0u;
+            place -= bitCount(mask & ~below(key, q, 0xffffffffu));
+            length += bitCount(mask);
+            if (same != 0xffffffffu) break;
+        }
+    }
+    if ((subgroupBallot(!end).x >> 31u) != 0u) {
+        uint ref = subgroupShuffle(prefix, 31u);
+        for (uint d = 32u; d <= 256u && base + d < count; d += 32u) {
+            uint q = i + d < count ? keys.v[i + d] : 0xffffffffu;
+            uint same = subgroupBallot((q >> 8u) == ref && i + d < count).x;
+            uint mask = (run >> 31u) != 0u ? same : 0u;
+            place += bitCount(mask & below(key, q, 0u));
+            length += bitCount(mask);
+            if (same != 0xffffffffu) break;
+        }
+    }
+    if (valid && length <= 256u) sorted.v[place] = id;
+
+    uint large = subgroupBallot(valid && length > 256u && begin).x;
+    if (large != 0u) longRun(base + uint(findLSB(large)), count);
+}
+#endif

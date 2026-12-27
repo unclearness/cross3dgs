@@ -10,7 +10,7 @@ std::string ProjectionShader(size_t gaussian_capacity, uint32_t sh_degree,
                              bool training, bool reorder_sh, bool flatten_camera_block,
                              bool enable_igs_edge = false, bool byte_targets = false,
                              bool split_sh_rest = false, bool enable_mip3d = false,
-                             bool exact_tile_cull = false);
+                             bool exact_tile_cull = false, size_t viewer_sh_rows = 0);
 
 std::string RasterShader(uint32_t tile_capacity);
 

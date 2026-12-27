@@ -27,11 +27,18 @@ trainer** built on **Vulkan compute**, with no CUDA. The same C++20 core
 Linux, on Apple GPUs through MoltenVK on macOS and iOS, and on Arm Mali and
 Qualcomm Adreno GPUs on Android.
 
-Each device gets its own **execution schedule**. A catalog of 256 schedules is
-filtered by **feasibility rules** that read the device limits, the workload,
-and known driver failures, and a **fixed preference order** picks one of the
-remaining schedules. Every schedule computes the same optimizer update, and
-the chosen schedule is recorded in each run's `bench.json`.
+The standard trainer selects an **execution schedule** before training.
+The paper evaluates 256 schedules. The current [catalog](libs/cross3dgs/src/schedule_ledger.cpp)
+contains 320, including the chunked raster backward variants. Feasibility
+rules check device limits, the workload and known driver failures. A fixed
+preference order selects a feasible implementation of the same optimizer
+update. Each run records the selected schedule in `bench.json`.
+
+[InstantGS](docs/instantgs.md) is a separate trainer with its own update
+schedule and GPU kernel selection. Use `--trainer instantgs` on the CLI.
+New captures on phones and tablets start with InstantGS.
+Its Vulkan 1.4 path on supported hardware leaves the standard trainer's
+Vulkan 1.1 target unchanged.
 
 The repository also contains **Android and iOS apps** that run the whole
 capture-to-view pipeline on the phone: AR capture, frame extraction, CPU
@@ -156,6 +163,7 @@ ctest --preset macos-release
 | Variable | Effect |
 |---|---|
 | `CROSS3DGS_VK_DEVICE` | Device index or name substring that chooses the GPU. |
+| `CROSS3DGS_VK_API` | InstantGS compute target. Use `auto` (default), `1.1` or `1.4`. |
 | `CROSS3DGS_VK_DEBUG` | `1` turns on the Vulkan validation layers. |
 
 ## Datasets
@@ -214,6 +222,24 @@ mode changes. Add `--viewer --viewer-every 100` to watch the training target and
 render side by side. `--help` lists every option. `model.ply` uses the standard
 3DGS layout and opens in common splat viewers.
 
+### InstantGS training
+
+Select the multi-view [InstantGS trainer](docs/instantgs.md) with
+`--trainer instantgs` on the existing CLI. It uses the strict raster
+cutoff and 999 updates by default. The regular trainer and its three
+speed modes keep their existing defaults.
+
+~~~powershell
+.\build\tools\train_cli\Release\cross_3dgs_train.exe --trainer instantgs `
+  --dataset-root data\360_v2 --scene bicycle --image-dir images_4 `
+  --output-ply out\instant\model.ply --benchmark-json out\instant\bench.json `
+  --evaluation-image-dir out\instant
+~~~
+
+The desktop runner accepts `--methods instantgs` or
+`--methods cross3dgs instantgs` for a comparison using each trainer's
+own schedule. Both phone runners accept `--config configs/instantgs.json`.
+
 ## Train and evaluate on Android
 
 The training app bundles the seven Mip-NeRF 360 scenes, so download them
@@ -243,7 +269,11 @@ uv run python scripts/benchmark_ios.py --device <udid> \
 
 The Android `:e2e` app and the iOS `cross3dgs_e2e_ios` app record a video with
 ARCore or ARKit, extract frames, run COLMAP with the AR poses as priors, train
-on the phone, and open a free-view viewer. See
+on the device, and open a free-view viewer. New runs use 60 frames,
+incremental SfM with sequential matching and shared intrinsics, and
+InstantGS with 999 updates. Select Cross3DGS for Demo or Full and its
+`quality`, `normal` and `fast` speed modes. A saved run keeps its trainer.
+See
 [android/E2E_README.md](android/E2E_README.md) and
 [ios/e2e/README.md](ios/e2e/README.md).
 
@@ -339,8 +369,10 @@ uv run python scripts/benchmark_brush_android.py --serial <adb serial> \
 |---|---|
 | `libs/cross3dgs/` | 3DGS training and rendering, schedule catalog and selection |
 | `libs/cross3dgs_gpu/` | Vulkan compute runtime (multi-pass programs, runtime GLSL compilation, device capabilities) |
+| `libs/cross3dgs_instant/` | Multi-view InstantGS training, evaluation and model export |
 | `libs/cross3dgs_sfm/` | CPU COLMAP sparse SfM shared by the Android and iOS capture apps |
 | `tools/train_cli/` | Desktop training CLI with an optional live viewer |
+| `tools/instant_cli/` | InstantGS arguments, standalone compatibility entry point and kernel comparison |
 | `tools/schedule_spec_cli/` | Writes the schedule catalog and policy, and the schedules feasible for a given device |
 | `android/` | Android training app (`:app`) and capture-to-view app (`:e2e`) |
 | `ios/` | iOS training app and capture-to-view app |

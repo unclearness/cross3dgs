@@ -1,6 +1,6 @@
 add_executable(cross_3dgs_train main.cpp)
 target_link_libraries(cross_3dgs_train PRIVATE
-    cross3dgs spdlog::spdlog)
+    cross3dgs cross3dgs_instant_cli spdlog::spdlog)
 if(CROSS_3DGS_BUILD_VIEWER)
     target_sources(cross_3dgs_train PRIVATE vk_viewer.cpp)
     target_link_libraries(cross_3dgs_train PRIVATE glfw)

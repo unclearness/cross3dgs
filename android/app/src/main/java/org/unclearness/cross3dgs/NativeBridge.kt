@@ -15,6 +15,11 @@ object NativeBridge {
     }
 
     external fun queryDeviceCaps(): String
+    external fun startInstantTraining(
+        sceneDir: String, outputDir: String, imageDir: String, sparseDir: String,
+        updates: Int, capacity: Int, pairCapacity: Int, seed: Int,
+        previewEvery: Int, panels: Boolean,
+    ): Boolean
     /** [viewLimit] caps the training views used (0 = all installed). */
     external fun startTraining(sceneDir: String, outputDir: String,
                                imageDir: String, sparseDir: String,

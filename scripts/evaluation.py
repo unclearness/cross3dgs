@@ -11,6 +11,7 @@ through ``uv run --with``.
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 from pathlib import Path
 
@@ -62,3 +63,41 @@ def evaluate_run(run_dir: Path, name: str, lpips: bool = True,
     result = json.loads((run_dir / "common_eval.json").read_text(encoding="utf-8"))
     return {key: result[key] for key in (
         "view_count", "mean_view_psnr", "ssim", "lpips_alex")}
+
+
+def check_instant_report(bench: dict, *, split: str = "test", updates: int | None = None,
+                         seed: int | None = None) -> None:
+    """Verify the dispatched trainer and reject invalid capacity-limited samples."""
+    if not bench or bench.get("trainer") != "instantgs":
+        raise SystemExit("Missing InstantGS result or incorrect trainer")
+    if bench.get("evaluation_split", split) != split:
+        raise SystemExit("InstantGS evaluation split disagrees with launch arguments")
+    if updates is not None and bench.get("updates") != updates:
+        raise SystemExit("InstantGS update count disagrees with launch arguments")
+    if seed is not None and bench.get("seed") != seed:
+        raise SystemExit("InstantGS seed disagrees with launch arguments")
+    if any(bench.get(key) for key in (
+            "gaussian_overflow", "pair_overflow", "large_overflow",
+            "probe_overflow", "split_clamped", "fast_training_raster")):
+        raise SystemExit("Invalid InstantGS sample. Check capacities and the raster cutoff.")
+
+
+def check_instant_images(output: Path, summary: dict, *, legacy: bool = False) -> None:
+    """Check both directories before scoring, including reused host output paths."""
+    count = summary.get("evaluation_views")
+    if count is None and legacy:
+        return
+    if not isinstance(count, int) or count <= 0:
+        raise SystemExit("Invalid InstantGS evaluation view count")
+    pattern = "{:05d}.png" if legacy else "view_{:03d}.png"
+    for folder in ("render", "target"):
+        names = {path.name for path in (output / folder).glob("*.png") if path.is_file()}
+        if len(names) != count or any(pattern.format(i) not in names for i in range(count)):
+            raise SystemExit(f"Unexpected number or names of InstantGS {folder} images")
+
+
+def check_instant_score(bench: dict, scores: dict) -> None:
+    # The device and the common evaluator score the same 8-bit RGB pixels.
+    # Allow for JSON rounding and the evaluator's single-precision MSE.
+    if not math.isclose(scores["mean_view_psnr"], bench["PSNR"], abs_tol=0.001):
+        raise SystemExit("InstantGS image PSNR disagrees with the training report")

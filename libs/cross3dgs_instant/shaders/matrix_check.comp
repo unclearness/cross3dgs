@@ -1,0 +1,52 @@
+#version 450
+// Check the actual multiply-adds with exactly representable test data.
+// None of this runs inside the training loop.
+#include "matrix.glsl"
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) writeonly buffer Result { uint ok; };
+
+float leftValue(int r, int k) {
+    return float((17 * r + 7 * k + r * k) % 29);
+}
+
+float rightValue(int k, int c) {
+    return float((11 * k + 5 * c + k * c) % 19);
+}
+
+f16vec2 leftPair(int r, int k) {
+    return f16vec2(leftValue(r, k), leftValue(r, k + 1));
+}
+
+f16vec2 rightPair(int k, int c) {
+    return f16vec2(rightValue(k, c), rightValue(k + 1, c));
+}
+
+void main() {
+    A8 a8;
+    B8 b8;
+    A16 a16;
+    B16 b16;
+    ACC result;
+    if (!subgroupAll(a8.length() == 4 && b8.length() == 2 &&
+                     a16.length() == 8 && b16.length() == 4 &&
+                     result.length() == 4)) {
+        return;
+    }
+    int row = int(gl_SubgroupInvocationID / 4u);
+    int col = 2 * int(gl_SubgroupInvocationID % 4u);
+    vec4 small = multiply8(leftPair(row, col), leftPair(row + 8, col),
+                           rightPair(col, row));
+    vec4 large = multiply16(leftPair(row, col), leftPair(row, col + 8),
+                            leftPair(row + 8, col), leftPair(row + 8, col + 8),
+                            rightPair(col, row), rightPair(col + 8, row));
+    bool valid = true;
+    for (int i = 0; i < 4; i++) {
+        float sum = 0.0;
+        for (int k = 0; k < 16; k++) {
+            sum += leftValue(row + 8 * (i / 2), k) * rightValue(k, col + i % 2);
+            if (k == 7) valid = valid && small[i] == sum;
+        }
+        valid = valid && large[i] == sum;
+    }
+    if (subgroupAll(valid) && subgroupElect()) ok = 1u;
+}

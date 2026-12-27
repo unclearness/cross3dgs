@@ -1,0 +1,154 @@
+#version 450
+#ifdef PAIRED_ROWS
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+// Two queued 64-splat buckets per workgroup. On wave64 each half owns
+// one bucket. On wave32 or SIMD16 each bucket uses a separate subgroup.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#ifndef EMULATE_FLOAT_ADD
+#extension GL_EXT_shader_atomic_float : require
+#endif
+#include "common.glsl"
+#include "storage.glsl"
+#include "subgroup.glsl"
+#ifdef KERNEL_WIDTH
+#define BUCKET_LANES KERNEL_WIDTH
+#else
+#define BUCKET_LANES 32
+#endif
+layout(local_size_x = 2 * BUCKET_LANES) in;
+layout(std430, binding = 0) readonly buffer Vals { uint v[]; } vals;
+LARGE_READ(1, Splats, uvec4, q, splats)
+layout(std430, binding = 2) readonly buffer PixState { uvec2 q[]; } pix_state;
+// Halves that loss.comp already multiplied by the gain below.
+layout(std430, binding = 3) readonly buffer DImage { uvec2 q[]; } dimage;
+#define GRAD_BINDING 4
+#include "gradient_add.glsl"
+layout(std430, binding = 5) readonly buffer Image { uvec2 q[]; } image;
+CHECKPOINTS_READ(6)
+layout(std430, binding = 7) readonly buffer BucketDir { uvec4 q[]; } bucket_dir;
+layout(std430, binding = 8) readonly buffer Indirect { uint v[]; } indirect;
+#ifdef SPLIT_TILE
+layout(std430, binding = 9) readonly buffer Right { uint v[]; } right_ids;
+const uint kWidth = TILE_W / 2u;
+const uint kSides = 2u;
+#else
+const uint kWidth = TILE_W;
+const uint kSides = 1u;
+#endif
+const int kRows = int(kWidth) * TILE_H / int(BUCKET_LANES);
+#include "frame.glsl"
+
+shared vec4 s_geom[2 * MATRIX_BUCKET];
+shared vec4 s_color[2 * MATRIX_BUCKET];
+shared float s_blue[2 * MATRIX_BUCKET];
+shared uint s_id[2 * MATRIX_BUCKET];
+
+#ifdef PAIRED_ROWS
+const int kPairs = kRows / 2;
+const float kCentre = 0.5 * float(kRows - 1);
+#endif
+#include "raster_gradients.glsl"
+
+void body(const bool stats, const bool freq) {
+    uint lane = WORD_LANE;
+    uint base = WORD_INDEX * MATRIX_BUCKET;
+    uint slot = linearGroup() * 2u + WORD_INDEX;
+    uint size = indirect.v[4u * IND_BUCKETS + 3u];
+    // For an odd pair, repeat the final bucket but suppress its writes.
+    bool enabled = slot < size;
+    slot = min(slot, size - 1u);
+    uint full = indirect.v[QUEUE_FULL];
+    if (slot >= full) {
+        uint tiles = kSides * pc.tiles_x * pc.tiles_y * pc.views;
+        uint prior = full, queue = 0u;
+        for (uint i = 0u; i < TAIL_QUEUES - 1u; ++i) {
+            uint limit = indirect.v[QUEUE_ENDS + i];
+            if (slot >= limit) {
+                prior = limit;
+                queue = i + 1u;
+            }
+        }
+        slot = uint(bucket_dir.q.length()) - 1u - queue * tiles - (slot - prior);
+    }
+    uvec4 entry = bucket_dir.q[slot];
+    uint start = entry.x;
+    uint first = entry.y;
+    uint view = entry.z >> 28u;
+    uint local_col = lane % kWidth;
+    uint local_row = (lane / kWidth) * uint(kRows);
+    uint column = (entry.z & 16383u) * kWidth + local_col;
+    uint row0 = ((entry.z >> 14u) & 16383u) * TILE_H + local_row;
+    uint checkpoint = entry.w >> 8u;
+    bool compact = (entry.w & PACKED_PIXEL_BIT) != 0u;
+    uint count = entry.w & (PACKED_PIXEL_BIT - 1u);
+    // Issue the indirect loads ahead of the independent image reads.
+    for (uint j = lane; j < MATRIX_BUCKET; j += BUCKET_LANES) {
+        // Only nonempty buckets are queued. Repeat the last record in
+        // padding lanes. Each pixel's local end masks those iterations.
+        uint at = start + min(j, count - 1u);
+#ifdef SPLIT_TILE
+        uint id = (entry.z & 1u) == 0u ? vals.v[at] : right_ids.v[at];
+#else
+        uint id = vals.v[at];
+#endif
+        uvec4 b = ROW_AT(splats, 2u * id + 1u);
+        s_geom[base + j] = uintBitsToFloat(ROW_AT(splats, 2u * id));
+        s_color[base + j] = vec4(uintBitsToFloat(b.xy), unpackHalf2x16(b.z));
+        s_blue[base + j] = unpackHalf2x16(b.w).x;
+        s_id[base + j] = id;
+    }
+    float T[kRows];
+    float rec[kRows];
+    uint end[kRows];
+    vec3 dlp[kRows];
+    for (int p = 0; p < kRows; p++) {
+        uint row = row0 + uint(p);
+        T[p] = 0.0;
+        rec[p] = 0.0;
+        end[p] = 0u;
+        dlp[p] = vec3(0.0);
+        if (column >= pc.width || row >= pc.height) continue;
+
+        uint i = (view * pc.height + row) * pc.width + column;
+        uvec2 state = pix_state.q[i];
+        uvec2 dw = dimage.q[i];
+        uint last = compact ? dw.y >> 16u : state.y;
+        if (last <= first) continue;
+        dlp[p] = vec3(unpackHalf2x16(dw.x), unpackHalf2x16(dw.y).x);
+        if (last > first + MATRIX_BUCKET) {
+            uint o = (checkpoint * TILE_H + local_row + uint(p)) * kWidth + local_col;
+            uvec2 ck = LOAD_CHECKPOINT(o);
+            uvec2 im = compact ? state : image.q[i];
+            vec2 tr = unpackHalf2x16(ck.x);
+            vec2 gb = unpackHalf2x16(ck.y);
+            vec3 final_color = vec3(unpackHalf2x16(im.x), unpackHalf2x16(im.y).x);
+            T[p] = tr.x;
+            rec[p] = dot(final_color - vec3(tr.y, gb), dlp[p]) / tr.x;
+            end[p] = MATRIX_BUCKET;
+        } else {
+            T[p] = compact ? unpackHalf2x16(state.y).y * (1.0 / 128.0)
+                           : uintBitsToFloat(state.x);
+            end[p] = last - first;
+        }
+    }
+    barrier();
+    float gain = exp2(float(max(0, findMSB(pc.width * pc.height) - 8)));
+    reduceBucket(stats, freq, base, lane, count, column, row0, enabled, 1.0 / gain,
+                 T, rec, end, dlp);
+}
+
+void main() {
+    // Compile out the extra sums in the tail, and hit testing on all
+    // but the frequency-statistics iterations.
+    if ((pc.flags & FRAME_FREQ) != 0u) {
+        body(true, true);
+    } else if ((pc.flags & FRAME_STATS) != 0u) {
+        body(true, false);
+    } else {
+        body(false, false);
+    }
+}

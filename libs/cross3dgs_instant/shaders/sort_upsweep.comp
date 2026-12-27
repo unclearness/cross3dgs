@@ -1,0 +1,38 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Radix sort, per-partition digit histograms.  The radix layout and GLSL of
+// the three sort kernels are adapted from VkSplat's radix-sort shaders (MIT
+// License, Copyright (c) 2024 jaesung-cs); see THIRD_PARTY_NOTICES.md.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer State { uint v[]; } state;
+layout(std430, binding = 1) readonly buffer Keys { uvec4 q[]; } keys;
+layout(std430, binding = 2) writeonly buffer PartitionHistogram { uint v[]; } partition_histogram;
+layout(push_constant) uniform Params { uint pass; uint shift; } pc;
+shared uint local_histogram[256];
+
+void main() {
+    uint index = gl_LocalInvocationID.x;
+    uint element_count = state.v[ST_SORT_COUNT];
+    uint partition_index = gl_WorkGroupID.x;
+    uint start = partition_index * 2048u;
+    local_histogram[index] = 0u;
+    barrier();
+    // Four adjacent keys per read. The trainer allocates whole
+    // partitions. Replace any stale tail words with the padding digit
+    // used by the stable scatter.
+    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+        uint first = start + 4u * (256u * i + index);
+        uvec4 words = keys.q[first / 4u];
+        uvec4 digits = (words >> pc.shift) & 255u;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint digit = first + j < element_count ? digits[j] : 255u;
+            atomicAdd(local_histogram[digit], 1u);
+        }
+    }
+    barrier();
+    // Interleave four partitions so the spine can scan an entire uvec4
+    // per load. The spine also publishes the totals for each digit.
+    partition_histogram.v[partitionCounter(partition_index, index)] =
+            local_histogram[index];
+}

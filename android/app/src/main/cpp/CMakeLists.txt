@@ -24,6 +24,7 @@ target_compile_definitions(cross3dgs_android PRIVATE
     CROSS_3DGS_CPU_ORACLE_LIBRARY=1)
 target_link_libraries(cross3dgs_android PRIVATE
     cross3dgs
+    cross3dgs_instant
     spdlog::spdlog
     android
     log

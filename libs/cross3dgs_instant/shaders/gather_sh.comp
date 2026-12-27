@@ -1,0 +1,59 @@
+#version 450
+// SH half of the density-event gather: every output inherits the SH rest
+// coefficients of its source.  First moments follow only where the source
+// keeps its optimizer state.  A long-axis parent also restarts its probe row
+// here.
+#include "common.glsl"
+#include "storage.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer State { uint v[]; } state;
+layout(std430, binding = 1) readonly buffer Counts { uint v[]; } counts;
+layout(std430, binding = 2) readonly buffer Positions { uint v[]; } positions;
+layout(std430, binding = 3) readonly buffer Blocks { uint v[]; } blocks;
+LARGE_READ(4, RestSrc, uvec4, q, rest_sh)
+LARGE_WRITE(5, RestDst, uvec4, q, rest_dst)
+LARGE_READ(6, ShMSrc, uvec4, q, shm)
+LARGE_WRITE(7, ShMDst, uvec4, q, shm_dst)
+layout(std430, binding = 8) readonly buffer FreqSrc { uint v[]; } freq;
+LARGE_WRITE(9, ProbeCount, uint, v, probe_count)
+LARGE_WRITE(10, ProbeLoss, float, v, probe_loss)
+layout(push_constant) uniform Params {
+    uint mode;
+    uint iteration;
+    uint capacity;
+    uint probe_capacity;
+} pc;
+
+void main() {
+    // The indirect grid still counts groups of 64 Gaussians. Give
+    // each source four adjacent lanes, one per 16-byte SH vector.
+    uint i = gl_GlobalInvocationID.x / 4u;
+    uint r = gl_GlobalInvocationID.x % 4u;
+    if (i >= state.v[ST_N]) {
+        return;
+    }
+    uint count = counts.v[i];
+    if (count == 0u) {
+        return;
+    }
+    uint dst = blocks.v[i >> SCAN_BLOCK_SHIFT] + positions.v[i];
+    if (dst >= pc.capacity) {
+        return;
+    }
+    count = min(count, pc.capacity - dst);
+    bool keep = pc.mode == MODE_COPY ||
+                (pc.mode == MODE_LONG_AXIS && count == 1u);
+    uvec4 values = ROW_AT(rest_sh, 4u * i + r);
+    uvec4 moments = keep ? ROW_AT(shm, 4u * i + r) : uvec4(0u);
+    for (uint o = 0u; o < count; o++) {
+        WRITE_ROW(rest_dst, 4u * (dst + o) + r, values);
+        WRITE_ROW(shm_dst, 4u * (dst + o) + r, moments);
+    }
+    if (pc.mode == MODE_LONG_AXIS && count == 2u) {
+        uint slot = min(freq.v[i * FREQ_STRIDE + 3u], pc.probe_capacity - 1u);
+        for (uint k = r; k < PROBE_CELLS; k += 4u) {
+            WRITE_WORD(probe_count, slot * PROBE_CELLS + k, 0u);
+            WRITE_WORD(probe_loss, slot * PROBE_CELLS + k, 0.0);
+        }
+    }
+}

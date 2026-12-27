@@ -14,6 +14,11 @@ configurations. PSNR is never more than 0.01 dB below the paper's value.
 
 ## Speed modes
 
+These modes apply to the standard Cross3DGS trainer. Select
+[InstantGS](instantgs.md) separately with `--trainer instantgs` on the CLI.
+The capture apps start new runs with InstantGS. Switch to Cross3DGS to
+use these speed modes.
+
 Every platform takes one of three speed modes. Each mode is a fixed set of
 options and adds to the mode before it
 ([`speed_mode.h`](../libs/cross3dgs/include/cross3dgs/speed_mode.h)):
@@ -202,6 +207,20 @@ for Cross3DGS in GLSL (see [Sources and licenses](#sources-and-licenses)).
 - No data or assets were added. perf-gs's optional blue-noise masks, which
   are under a separate non-commercial license, are not used.
 
-[`perf_survey_experiment_log.md`](perf_survey_experiment_log.md) has the
-per-option measurements, the options that were tried and not adopted, and the
-scripts that produced them.
+## Comparing individual options
+
+[`run_sweep.py`](../scripts/perf_survey/run_sweep.py) runs desktop variants.
+[`android_ab.py`](../scripts/perf_survey/android_ab.py) starts each Android
+variant from the same checkpoint. The flags add to the selected Cross3DGS
+mode, so record the mode as well as the flags. A sweep called `base` still
+uses that mode. Use the camera-ready branch for the original baseline.
+
+| Option | Training CLI | Android `perf_flags` |
+| --- | --- | --- |
+| Exact tile culling | `--exact-tile-cull` | 1 |
+| Tile SSIM | `--tile-ssim` | 2 |
+| Stochastic rounding | `--adam-moments bf16sr` | 4 with `adam_moments=bf16` |
+| Sparse Adam, mode 3 | `--sparse-adam-mode 3` | 8 |
+| Strided pixel sampling | `--pixel-stride 2` | 16 |
+| Fenced per-pass timing | — | 32 |
+| Chunked raster backward | `--chunked-raster-backward` with 4, 8, 16 or 32 | 64 for 16, 128 for 8 or 192 for 4 |

@@ -1,0 +1,24 @@
+#version 450
+// Second half of the prefix sum: turns the block totals into block offsets
+// and publishes the output count, clamped to the Gaussian capacity.
+#include "common.glsl"
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer State { uint v[]; } state;
+layout(std430, binding = 1) buffer Blocks { uint v[]; } blocks;
+layout(push_constant) uniform Params { uint capacity; } pc;
+
+void main() {
+    uint n = state.v[ST_N];
+    uint block_count = (n + SCAN_BLOCK - 1u) / SCAN_BLOCK;
+    uint total = 0u;
+    for (uint b = 0u; b < block_count; b++) {
+        uint count = blocks.v[b];
+        blocks.v[b] = total;
+        total += count;
+    }
+    if (total > pc.capacity) {
+        state.v[ST_FLAGS] |= FLAG_GAUSSIAN_OVERFLOW;
+        total = pc.capacity;
+    }
+    state.v[ST_NEW_N] = total;
+}

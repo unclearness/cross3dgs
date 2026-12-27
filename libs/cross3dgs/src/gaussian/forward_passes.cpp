@@ -1,6 +1,7 @@
 #include "program_impl.h"
 #include "shaders.h"
 
+#include <bit>
 #include <utility>
 
 #include "cross3dgs/gpu/gpu_primitives.h"
@@ -10,6 +11,15 @@ namespace cross3dgs {
 using namespace detail;
 
 void GaussianForwardProgram::Impl::addForwardPasses(bool adreno_camera_workaround) {
+    // Projection, pair enumeration, subtile masks and blending need one
+    // alpha threshold. A zero world scale keeps the standard filter.
+    const auto adapt_viewer = [&](std::string source) {
+        if (config.instantgs_world_scale == 0.0f) return source;
+        const auto bits = std::bit_cast<uint32_t>(0.2f * config.instantgs_world_scale);
+        source.insert(source.find('\n') + 1, "#define INSTANTGS_NEAR uintBitsToFloat(" +
+                                              std::to_string(bits) + "u)\n");
+        return Replace(std::move(source), "0.00392156862745", "0.00390625");
+    };
     if (config.resident_view_capacity > 0) {
         program.addPass(
                 {"select_resident_camera",
@@ -57,7 +67,13 @@ void GaussianForwardProgram::Impl::addForwardPasses(bool adreno_camera_workaroun
              gpu::PipelineStage::Compute,
              gpu::AccessMode::Write,
              {}}};
-    if (split_sh_rest_storage) {
+    if (viewer_sh_rows) {
+        for (size_t i = 1; i < viewer_sh_pages.size(); ++i) {
+            projection_forward_buffers.push_back(viewer_sh_pages[i]);
+            projection_forward_resources.push_back(
+                    {viewer_sh_pages[i], gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}});
+        }
+    } else if (split_sh_rest_storage) {
         projection_forward_buffers.push_back(sh_rest_b);
         projection_forward_resources.push_back(
                 {sh_rest_b, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}});
@@ -93,12 +109,11 @@ void GaussianForwardProgram::Impl::addForwardPasses(bool adreno_camera_workaroun
                          (config.gaussian_capacity + 255) / 256))});
     }
     program.addPass({"projection_sh_count",
-                     ProjectionShader(config.gaussian_capacity, config.sh_degree,
-                                      config.enable_optimizer, reorder_sh,
-                                      adreno_camera_workaround, igs_edge_enabled,
-                                      config.byte_targets, split_sh_rest_storage,
-                                      config.enable_mip3d_filter,
-                                      config.exact_tile_cull),
+                     adapt_viewer(ProjectionShader(
+                             config.gaussian_capacity, config.sh_degree, config.enable_optimizer,
+                             reorder_sh, adreno_camera_workaround, igs_edge_enabled,
+                             config.byte_targets, split_sh_rest_storage,
+                             config.enable_mip3d_filter, config.exact_tile_cull, viewer_sh_rows)),
                      std::move(projection_forward_buffers),
                      std::move(projection_forward_resources),
                      gpu::DispatchDesc::Direct(static_cast<uint32_t>(
@@ -241,9 +256,9 @@ void GaussianForwardProgram::Impl::addForwardPasses(bool adreno_camera_workaroun
                 {conic_opacity, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}});
     }
     program.addPass({"emit_radix_pairs",
-                     EmitPairsShader(config.gaussian_capacity, pair_capacity,
-                                     depth_bits, config.full_depth_sort,
-                                     config.exact_tile_cull),
+                     adapt_viewer(EmitPairsShader(
+                             config.gaussian_capacity, pair_capacity, depth_bits,
+                             config.full_depth_sort, config.exact_tile_cull)),
                      std::move(emit_buffers), std::move(emit_resources),
                      pair_dispatch()});
     AddRadixSortU32(program, radix_keys_a, radix_values_a, radix_keys_b, radix_values_b,
@@ -279,13 +294,13 @@ void GaussianForwardProgram::Impl::addForwardPasses(bool adreno_camera_workaroun
     }
     program.addPass(
             {"find_tile_ends",
-             RangeEndsShader(depth_bits, config.tile_bin_capacity, grid_width,
-                             config.pixel_stride == 2),
+             adapt_viewer(RangeEndsShader(depth_bits, config.tile_bin_capacity, grid_width,
+                                            config.pixel_stride == 2)),
              std::move(range_end_buffers), std::move(range_end_resources),
              pair_dispatch()});
     program.addPass(
             {"tile_raster",
-             RasterShader(config.tile_bin_capacity),
+             adapt_viewer(RasterShader(config.tile_bin_capacity)),
              {camera, projected, conic_opacity, rgb, tile_counts, tile_ids, color,
               contributors, tile_masks, tile_offsets},
              {{camera, gpu::PipelineStage::Compute, gpu::AccessMode::Read, {}},

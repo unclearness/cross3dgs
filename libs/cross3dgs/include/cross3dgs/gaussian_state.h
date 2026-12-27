@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -40,6 +41,15 @@ glm::mat3 RotationToDownPositiveY(const glm::vec3& world_down);
 // and view-dependent color all turn with it.
 GaussianStateCpu RotateGaussianState(const GaussianStateCpu& state,
                                      const glm::mat3& rotation);
+// Export large models without materializing a second full copy on the
+// CPU. A non-empty path selects that format. The producer returns
+// exactly the requested range in the same layout as GaussianStateCpu.
+using GaussianChunkReader =
+        std::function<GaussianStateCpu(size_t first, size_t count)>;
+void SaveGaussianModelChunks(const std::filesystem::path& ply,
+                             const std::filesystem::path& checkpoint,
+                             size_t count, const GaussianChunkReader& read);
+
 void SaveGaussianCheckpoint(const std::filesystem::path& path,
                             const GaussianStateCpu& state);
 GaussianStateCpu LoadGaussianCheckpoint(const std::filesystem::path& path);

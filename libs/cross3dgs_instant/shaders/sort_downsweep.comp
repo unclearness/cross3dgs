@@ -1,0 +1,191 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Radix sort, stable scatter of one 2048-key partition.  Adapted from
+// VkSplat (MIT, see sort_upsweep.comp).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "subgroup.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer State { uint v[]; } state;
+layout(std430, binding = 1) readonly buffer GlobalHistogram { uint v[]; } global_histogram;
+layout(std430, binding = 2) readonly buffer PartitionHistogram { uint v[]; } partition_histogram;
+layout(std430, binding = 3) readonly buffer KeysIn { uint v[]; } keys_in;
+layout(std430, binding = 4) readonly buffer ValuesIn { uint v[]; } values_in;
+layout(std430, binding = 5) writeonly buffer KeysOut { uint v[]; } keys_out;
+layout(std430, binding = 6) writeonly buffer ValuesOut { uint v[]; } values_out;
+layout(push_constant) uniform Params { uint pass; uint shift; } pc;
+shared uint histogram[8 * 256];
+#ifdef PAIRED_SCATTER
+shared uint values[2048];
+#endif
+shared uint sums[256];
+shared uint upper[256u / WAVE_WIDTH];
+
+void main() {
+    uint index = gl_SubgroupID * WAVE_WIDTH + gl_SubgroupInvocationID;
+    uint lane = index & 31u;
+    uint subgroup = index >> 5u;
+    uint partition_index = gl_WorkGroupID.x;
+    uint start = partition_index * 2048u;
+    uint global_count = global_histogram.v[pc.pass * 256u + index];
+    uint prefix = partition_histogram.v[partitionCounter(partition_index, index)];
+    uint element_count = state.v[ST_SORT_COUNT];
+    // Each of the eight 32-lane groups owns one row of 256 counters. The
+    // group processes consecutive 32-key runs in input order.
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint bin = subgroup * 256u + i * 32u + lane;
+        histogram[bin] = 0u;
+#if defined(SHARED_PEERS) && defined(PAIRED_SCATTER)
+        values[bin] = 0u;
+#endif
+    }
+    barrier();
+
+    // Issue the independent reads before ranking. As in the upsweep,
+    // keys are allocated in whole partitions. Values need only cover
+    // the live count. Only nonempty partitions are dispatched.
+    uint local_keys[8];
+    uint local_values[8];
+    uint local_digits[8];
+    uint local_offsets[8];
+    uint first = start + subgroup * 256u + lane;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint at = first + i * 32u;
+        local_keys[i] = keys_in.v[at];
+        local_values[i] = values_in.v[min(at, element_count - 1u)];
+    }
+    if (start + 2048u > element_count) {
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            if (first + i * 32u >= element_count) local_keys[i] = 0xffffffffu;
+        }
+    }
+
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint digit = (local_keys[i] >> pc.shift) & 255u;
+        local_digits[i] = digit;
+        uint bin = subgroup * 256u + digit;
+#if defined(SHARED_PEERS) && defined(PAIRED_SCATTER)
+        // Build one bit mask per digit in the unused value transpose.
+        // This avoids eight emulated wave64 ballots per key on Adreno.
+        atomicOr(values[bin], 1u << lane);
+        barrier();
+        uint peers = values[bin];
+#else
+#ifdef NATIVE_16
+        uint peers = 0xffffu;
+#else
+        uint peers = 0xffffffffu;
+#endif
+        [[unroll]] for (uint bit = 0u; bit < 8u; bit++) {
+            uint value = (digit >> bit) & 1u;
+            uint ones = waveBallot(value != 0u)[WAVE_WORD];
+            peers &= (value - 1u) ^ ones;
+        }
+#endif
+#if defined(NATIVE_16) && !(defined(SHARED_PEERS) && defined(PAIRED_SCATTER))
+        // Two adjacent subgroups share a histogram row. Advance the
+        // lower half first so equal digits remain in input order.
+        uint rank = bitCount(peers & gl_SubgroupLtMask.x);
+        uint off = 0u;
+        [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+            bool active_half = (lane >> 4u) == h;
+            if (active_half) off = histogram[bin];
+            barrier();
+            if (active_half && rank == 0u) histogram[bin] = off + bitCount(peers);
+            barrier();
+        }
+#else
+        uint rank = bitCount(peers & ((1u << lane) - 1u));
+        // Peers read the same previous count. Only the first lane of
+        // each digit advances it. Keep reads and writes in separate
+        // phases, including the boundary between consecutive runs.
+        uint off = histogram[bin];
+        barrier();
+        if (rank == 0u) {
+            histogram[bin] = off + bitCount(peers);
+#if defined(SHARED_PEERS) && defined(PAIRED_SCATTER)
+            values[bin] = 0u;
+#endif
+        }
+        barrier();
+#endif
+        local_offsets[i] = off + rank;
+    }
+
+    // Transpose the scan: one thread per digit, then a block-wide scan of
+    // the 256 totals.
+    uint starts[8];
+    uint count = 0u;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        starts[i] = count;
+        count += histogram[i * 256u + index];
+    }
+    // Scan the local and global digit counts at the same barriers.
+    uint prior = subgroupExclusiveAdd(count);
+    uint total = subgroupAdd(count);
+    uint global_prior = subgroupExclusiveAdd(global_count);
+    uint global_total = subgroupAdd(global_count);
+    if (gl_SubgroupInvocationID == 0u) {
+        sums[gl_SubgroupID] = total;
+        upper[gl_SubgroupID] = global_total;
+    }
+    barrier();
+    // Each subgroup scans the subgroup totals locally, so there is no
+    // second round of shared writes and synchronization for these sums.
+    uint j = gl_SubgroupInvocationID;
+    uint local_start = subgroupExclusiveAdd(j < 256u / WAVE_WIDTH ? sums[j] : 0u);
+    uint global_start = subgroupExclusiveAdd(j < 256u / WAVE_WIDTH ? upper[j] : 0u);
+    prior += subgroupShuffle(local_start, gl_SubgroupID);
+    global_prior += subgroupShuffle(global_start, gl_SubgroupID);
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        histogram[i * 256u + index] = prior + starts[i];
+    }
+    barrier();
+    sums[index] = global_prior + prefix - prior;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        local_offsets[i] += histogram[subgroup * 256u + local_digits[i]];
+    }
+    barrier();
+
+    [[unroll]] for (uint i = 0u; i < 8u; i++)
+        histogram[local_offsets[i]] = local_keys[i];
+#ifdef PAIRED_SCATTER
+    // Transpose both arrays at once when there is enough shared memory.
+    [[unroll]] for (uint i = 0u; i < 8u; i++)
+        values[local_offsets[i]] = local_values[i];
+#endif
+    barrier();
+    uint destination_offsets[8];
+    [[unroll]] for (uint i = index; i < 2048u; i += 256u) {
+        uint key = histogram[i];
+#ifdef PAIRED_SCATTER
+        uint value = values[i];
+#endif
+        uint digit = (key >> pc.shift) & 255u;
+        uint destination = sums[digit] + i;
+        if (destination < element_count) {
+            keys_out.v[destination] = key;
+#ifdef PAIRED_SCATTER
+            values_out.v[destination] = value;
+#endif
+        }
+#ifndef PAIRED_SCATTER
+        destination_offsets[i / 256u] = destination;
+#endif
+    }
+#ifndef PAIRED_SCATTER
+    // On smaller devices reuse the key scratch for the second transpose.
+    barrier();
+    [[unroll]] for (uint i = 0u; i < 8u; i++)
+        histogram[local_offsets[i]] = local_values[i];
+    barrier();
+    [[unroll]] for (uint i = index; i < 2048u; i += 256u) {
+        uint destination = destination_offsets[i / 256u];
+        if (destination < element_count)
+            values_out.v[destination] = histogram[i];
+    }
+#endif
+}

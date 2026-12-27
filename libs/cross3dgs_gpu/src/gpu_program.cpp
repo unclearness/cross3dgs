@@ -76,6 +76,7 @@ DeviceCaps QueryDeviceCaps(const VkContext& context) {
     caps.vendor_id = properties.vendorID;
     caps.device_id = properties.deviceID;
     caps.max_workgroup_invocations = properties.limits.maxComputeWorkGroupInvocations;
+    caps.max_compute_groups_x = properties.limits.maxComputeWorkGroupCount[0];
     caps.max_shared_memory = properties.limits.maxComputeSharedMemorySize;
     caps.max_storage_buffer_bindings = std::min(
             properties.limits.maxPerStageDescriptorStorageBuffers,
@@ -183,6 +184,18 @@ struct CustomGpuProgram::Impl {
 
     const BufferState& state(const BufferVariable& variable) const {
         return const_cast<Impl*>(this)->state(variable);
+    }
+
+    void submitAndWait(uint32_t command_index) {
+        vkw::ResetFence(ctx->device, fence);
+        vkw::QueueSubmit(ctx->queue, command_buffers->cmd_bufs[command_index], fence);
+        // A lost device must be attributed to this dispatch. Continuing
+        // would report a later preview or transfer as the failing operation.
+        const vk::Result result = vkw::WaitForFence(ctx->device, fence);
+        if (result != vk::Result::eSuccess) {
+            throw std::runtime_error("compute submission failed (" +
+                                     vk::to_string(result) + ")");
+        }
     }
 
     void validateRange(const ResourceUse& use) const {
@@ -512,8 +525,7 @@ void CustomGpuProgram::build() {
     impl.command_buffers = vkw::CreateCommandBuffersPack(
             impl.ctx->device, impl.ctx->queue_family_idx, 2);
     impl.fence = vkw::CreateFence(impl.ctx->device);
-    const bool timestamps = impl.profiling_enabled &&
-                            impl.ctx->limits.timestampComputeAndGraphics;
+    const bool timestamps = impl.profiling_enabled && impl.ctx->timestamp_valid_bits != 0;
     if (timestamps) {
         impl.query_pool = impl.ctx->device->createQueryPoolUnique(
                 {{}, vk::QueryType::eTimestamp,
@@ -627,10 +639,7 @@ void CustomGpuProgram::execute() {
 void CustomGpuProgram::executeWithoutTimingReadback() {
     Impl& impl = *m_impl;
     CROSS3DGS_CHECK(impl.built, "execute called before build");
-    vkw::ResetFence(impl.ctx->device, impl.fence);
-    vkw::QueueSubmit(impl.ctx->queue, impl.command_buffers->cmd_bufs[0],
-                     impl.fence);
-    vkw::WaitForFence(impl.ctx->device, impl.fence);
+    impl.submitAndWait(0);
 }
 
 void CustomGpuProgram::executeBatch(uint32_t repeat_count) {
@@ -644,18 +653,11 @@ void CustomGpuProgram::executeBatch(uint32_t repeat_count) {
         // VkContext::split_batch_submits).
         for (uint32_t repetition = 0; repetition < repeat_count;
              repetition++) {
-            vkw::ResetFence(impl.ctx->device, impl.fence);
-            vkw::QueueSubmit(impl.ctx->queue,
-                             impl.command_buffers->cmd_bufs[0], impl.fence);
-            vkw::WaitForFence(impl.ctx->device, impl.fence);
+            impl.submitAndWait(0);
         }
         return;
     }
-    vkw::ResetFence(impl.ctx->device, impl.fence);
-    const uint32_t command_index=repeat_count==8 ? 1u : 0u;
-    vkw::QueueSubmit(impl.ctx->queue, impl.command_buffers->cmd_bufs[command_index],
-                     impl.fence);
-    vkw::WaitForFence(impl.ctx->device, impl.fence);
+    impl.submitAndWait(repeat_count == 8 ? 1u : 0u);
     if (!impl.query_pool || repeat_count!=1) {
         return;
     }
@@ -668,9 +670,10 @@ void CustomGpuProgram::executeBatch(uint32_t repeat_count) {
         return;
     }
     for (size_t index = 0; index < impl.passes.size(); index++) {
+        const auto elapsed = TimestampTicks(ticks[2 * index], ticks[2 * index + 1],
+                                            impl.ctx->timestamp_valid_bits);
         impl.timings[index].gpu_microseconds =
-                double(ticks[2 * index + 1] - ticks[2 * index]) *
-                impl.ctx->limits.timestampPeriod * 1e-3;
+                double(elapsed) * impl.ctx->limits.timestampPeriod * 1e-3;
     }
 }
 

@@ -9,6 +9,7 @@
 //   -run_id <id>               open (or create) a specific run
 //   -preset demo|full          preset for the fresh run
 //   -frame_target_count <n>    frames to extract (8..240)
+//   -trainer cross3dgs|instantgs   defaults to InstantGS for new captures
 //   -speed_mode fast|normal|quality  speed mode of the run (default fast;
 //                              cross3dgs/speed_mode.h)
 //   -auto_start YES            continue the opened run to the end
@@ -21,6 +22,8 @@
 //   -shared_intrinsics YES|NO  SfM settings of the run (default incremental,
 //                              sequential, YES)
 //   -saved_capture <id>        start a run from a sealed capture
+//   -reuse_sfm <run id>        train again with the same registered images
+//                              and cameras, in a separate run
 //   -viewer_reference_image <name>  viewer reference camera
 //   -sfm_preview NO            no SfM live preview for new runs (timing
 //                              A/Bs); recorded in pipeline_config
@@ -36,6 +39,7 @@
 #include <array>
 #include <atomic>
 #include <string>
+#include <sys/utsname.h>
 #include <vector>
 
 #import "E2eCaptureViewController.h"
@@ -59,6 +63,28 @@ constexpr NSInteger kMinIterations = 1;
 constexpr NSInteger kMaxIterations = 100000;
 constexpr NSInteger kMinCapacity = 10000;
 constexpr NSInteger kMaxCapacity = 2000000;
+constexpr NSInteger kMaxInstantCapacity = 3000000;
+#ifdef CROSS_3DGS_WITH_INSTANTGS
+constexpr BOOL kInstantAvailable = YES;
+#else
+constexpr BOOL kInstantAvailable = NO;
+#endif
+
+BOOL IsInstant(NSDictionary* config) {
+    return [config[@"trainer"] isEqual:@"instantgs"];
+}
+
+NSMutableDictionary* InstantConfig() {
+    return [@{
+        @"trainer" : @"instantgs",
+        @"iterations" : @999,
+        @"gaussian_capacity" : @2400000,
+        @"pair_capacity" : @16777216,
+        @"sh_degree" : @3,
+        @"density_strategy" : @"instantgs",
+        @"strict_raster" : @YES,
+    } mutableCopy];
+}
 constexpr int kViewerSweepFrames = 60;
 constexpr float kViewerSweepYawSpan = 0.7f;
 constexpr float kOrbitTurnPerSweep = 3.14159f;
@@ -82,13 +108,45 @@ NSString* E2eSpeedMode(NSDictionary* config) {
 
 long long NowMs() { return (long long)(CACurrentMediaTime() * 1000.0); }
 
+NSDictionary* E2eEnvironment(void) {
+    struct utsname name {};
+    uname(&name);
+    NSDictionary* info = NSBundle.mainBundle.infoDictionary;
+    return @{
+        @"manufacturer" : @"Apple",
+        @"model" : UIDevice.currentDevice.model,
+        @"device" : [NSString stringWithUTF8String:name.machine],
+        @"ios_version" : UIDevice.currentDevice.systemVersion,
+        @"kernel" : [NSString stringWithUTF8String:name.version],
+        @"application_id" : NSBundle.mainBundle.bundleIdentifier ?: @"unknown",
+        @"application_version" : info[@"CFBundleShortVersionString"] ?: @"unknown",
+        @"application_build" : info[@"CFBundleVersion"] ?: @"unknown",
+    };
+}
+
+// Shorten exact multiples only so custom settings keep their actual value.
+NSString* TrainingCount(NSNumber* number) {
+    const long value = static_cast<long>(number.integerValue);
+    if (value >= 1000000 && value % 1000000 == 0) return [NSString stringWithFormat:@"%ldM", value / 1000000];
+    if (value >= 1000 && value % 1000 == 0) return [NSString stringWithFormat:@"%ldk", value / 1000];
+    return number.stringValue;
+}
+
+BOOL ValidRunId(NSString* name) {
+    NSCharacterSet* invalid = [[NSCharacterSet characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"] invertedSet];
+    return name.length > 0 && ![name isEqual:@"."] && ![name isEqual:@".."] &&
+           [name rangeOfCharacterFromSet:invalid].location == NSNotFound;
+}
+
 // Copies `pixels` (RGBA8, row-major) into a new image.
 UIImage* ImageFromRgbaBytes(const unsigned char* pixels, size_t width, size_t height) {
     NSData* data = [NSData dataWithBytes:pixels length:width * height * 4];
     CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     CGImageRef cg = CGImageCreate(width, height, 8, 32, width * 4, space,
-                                  kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big, provider,
+                                  static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipLast) | kCGBitmapByteOrder32Big,
+                                  provider,
                                   nullptr, false, kCGRenderingIntentDefault);
     UIImage* result = [UIImage imageWithCGImage:cg];
     CGImageRelease(cg);
@@ -149,6 +207,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     UIButton* _importVideoButton;
     UIButton* _savedCaptureButton;
     UIButton* _frozenReplayButton;
+    UIButton* _trainerButton;
     UIButton* _presetButton;
     UIButton* _frameTargetButton;
     UIButton* _sfmSettingsButton;
@@ -195,6 +254,11 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
 
 #pragma mark - Lifecycle
 
+- (void)dealloc {
+    cross3dgs_ios::Engine::instance().setCallbacks({});
+    cross3dgs_ios::Engine::instance().releaseViewer();
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.systemBackgroundColor;
@@ -215,9 +279,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
 
     NSUserDefaults* args = NSUserDefaults.standardUserDefaults;
     NSString* requested = [args stringForKey:@"run_id"] ?: E2eUniqueId(@"run");
-    NSCharacterSet* invalid = [[NSCharacterSet characterSetWithCharactersInString:
-            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"] invertedSet];
-    if ([requested rangeOfCharacterFromSet:invalid].location != NSNotFound) requested = E2eUniqueId(@"run");
+    if (!ValidRunId(requested)) requested = E2eUniqueId(@"run");
     NSString* launchPreset = [[args stringForKey:@"preset"] lowercaseString];
     if (![launchPreset isEqualToString:@"demo"] && ![launchPreset isEqualToString:@"full"]) launchPreset = nil;
     if ([args objectForKey:@"screen_brightness"] != nil) {
@@ -237,17 +299,32 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     _frameTargetCount = [args integerForKey:@"frame_target_count"] ?: [_manifest[@"frame_target_count"] integerValue]
                                                                         ?: kDefaultFrameTargetCount;
     _frameTargetCount = std::clamp(_frameTargetCount, kMinFrameTargetCount, kMaxFrameTargetCount);
-    if (_manifest != nil && launchPreset == nil) {
-        _optimizationConfig = [_manifest[@"optimization_config"] mutableCopy];
-    } else {
-        _optimizationConfig = [self configForPreset:_preset];
-        if (_manifest != nil) _optimizationConfig[@"speed_mode"] = E2eSpeedMode(_manifest[@"optimization_config"]);
-    }
     NSString* launchSpeedMode = [[args stringForKey:@"speed_mode"] lowercaseString];
+    NSString* trainer = E2eLaunchTrainer(_manifest, [args stringForKey:@"trainer"],
+                                         launchPreset != nil || launchSpeedMode != nil,
+                                         kInstantAvailable);
+    NSDictionary* previous = _manifest[@"optimization_config"];
+    if ([trainer isEqual:@"instantgs"]) {
+        if (!kInstantAvailable) {
+            NSLog(@"Build with CROSS_3DGS_IOS_INSTANTGS=ON to train with InstantGS");
+            return;
+        }
+        _optimizationConfig = IsInstant(previous) && !launchPreset ? [previous mutableCopy] : InstantConfig();
+    } else if ([trainer isEqual:@"cross3dgs"]) {
+        if (previous && !IsInstant(previous) && !launchPreset) {
+            _optimizationConfig = [previous mutableCopy];
+        } else {
+            _optimizationConfig = [self configForPreset:_preset];
+            _optimizationConfig[@"speed_mode"] = E2eSpeedMode(previous);
+        }
+    } else {
+        NSLog(@"Unknown trainer %@", trainer);
+        return;
+    }
     if (launchSpeedMode != nil) {
-        if (![E2eSpeedModes() containsObject:launchSpeedMode]) {
-            NSLog(@"-speed_mode must be fast, normal or quality: %@", launchSpeedMode);
-            abort();
+        if (IsInstant(_optimizationConfig) || ![E2eSpeedModes() containsObject:launchSpeedMode]) {
+            NSLog(@"-speed_mode fast|normal|quality requires the Cross3DGS trainer");
+            return;
         }
         _optimizationConfig[@"speed_mode"] = launchSpeedMode;
     }
@@ -305,6 +382,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
 
 - (NSMutableDictionary*)configForPreset:(NSString*)preset {
     return [@{
+        @"trainer" : @"cross3dgs",
         @"iterations" : @([E2ePreset iterationsForPreset:preset]),
         @"gaussian_capacity" : @([E2ePreset capacityForPreset:preset]),
         @"sh_degree" : @3,
@@ -318,6 +396,15 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     NSUserDefaults* args = NSUserDefaults.standardUserDefaults;
     const BOOL preview = [args objectForKey:@"sfm_preview"] == nil || [args boolForKey:@"sfm_preview"];
     return E2ePipelineConfig(_frameTargetCount, _optimizationConfig, _preset, kTileBinCapacity, preview, _sfmConfig);
+}
+
+// Keep the capture and registration settings that produced the cameras.
+- (NSMutableDictionary*)optimizerConfigWithRegistration:(NSDictionary*)earlier {
+    NSMutableDictionary* config = [[self pipelineConfig] mutableCopy];
+    for (NSString* key in earlier) {
+        if ([key hasPrefix:@"sfm"] || [key isEqual:@"capture_api"]) config[key] = earlier[key];
+    }
+    return config;
 }
 
 - (NSString*)stage {
@@ -354,6 +441,8 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
         return updated;
     };
     UIButton* button = [UIButton buttonWithConfiguration:config primaryAction:nil];
+    button.titleLabel.adjustsFontSizeToFitWidth = YES;
+    button.titleLabel.minimumScaleFactor = 0.85;
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     return button;
 }
@@ -386,13 +475,17 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     _importVideoButton = [self button:@"Import video" action:@selector(chooseVideo)];
     _savedCaptureButton = [self button:@"Run saved capture" action:@selector(chooseSavedCapture)];
     _frozenReplayButton = [self button:@"Replay frozen SfM input" action:@selector(chooseFrozenReplay)];
+#ifdef CROSS_3DGS_WITH_INSTANTGS
+    _trainerButton = [self button:@"" action:@selector(showTrainingMethods)];
+#endif
     _presetButton = [self button:@"" action:@selector(togglePreset)];
     _frameTargetButton = [self button:@"" action:@selector(showFrameTargetDialog)];
     _sfmSettingsButton = [self button:@"" action:@selector(showSfmSettings)];
     _settingsButton = [self button:@"" action:@selector(showOptimizationSettings)];
     _viewButton = [self button:@"View result" action:@selector(prepareViewerAndRender)];
     _resetViewButton = [self button:@"Reset view" action:@selector(resetView)];
-    _cancelButton = [self button:@"Cancel stage" action:@selector(cancelStage)];
+    _cancelButton = [self button:@"Cancel" action:@selector(cancelStage)];
+    _cancelButton.accessibilityLabel = @"Cancel stage";
     _shareButton = [self button:@"Share PLY" action:@selector(sharePly)];
     _progress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
 
@@ -435,7 +528,11 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
         [self row:@[ _captureButton, _extractButton, _sfmButton, _optimizeButton ]],
         [self row:@[ _importVideoButton, _openFinishedButton ]],
         [self row:@[ _savedCaptureButton, _frozenReplayButton ]],
+#ifdef CROSS_3DGS_WITH_INSTANTGS
+        [self row:@[ _trainerButton, _presetButton, _frameTargetButton ]],
+#else
         [self row:@[ _presetButton, _frameTargetButton ]],
+#endif
         [self row:@[ _sfmSettingsButton, _settingsButton ]],
         _progress,
         _surface,
@@ -465,25 +562,32 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
         manifest = [_manifest copy];
     }
     NSString* stage = manifest[@"stage"];
-    [self setTitle:[NSString stringWithFormat:@"Preset: %@", _preset.uppercaseString] ofButton:_presetButton];
-    [self setTitle:[NSString stringWithFormat:@"Extract frames: %ld", (long)_frameTargetCount]
-          ofButton:_frameTargetButton];
-    const BOOL globalMapper = [_sfmConfig[@"mapper"] isEqualToString:@"global"];
-    [self setTitle:[NSString stringWithFormat:@"SfM %@%@%@", [_sfmConfig[@"mapper"] uppercaseString],
-                                              globalMapper ? @""
-                                              : [_sfmConfig[@"matching"] isEqualToString:@"exhaustive"]
-                                                      ? @" brute force"
-                                                      : @" sequential",
-                                              [_sfmConfig[@"shared_intrinsics"] boolValue] ? @"" : @" per-image K"]
+    const BOOL instant = IsInstant(_optimizationConfig);
+    if (_trainerButton) {
+        [self setTitle:instant ? @"InstantGS" : @"Cross3DGS" ofButton:_trainerButton];
+        _trainerButton.accessibilityHint = @"Change training method";
+    }
+    [self setTitle:instant ? @"Strict" : _preset.capitalizedString ofButton:_presetButton];
+    _presetButton.accessibilityHint = instant ? @"Strict rasterization" : @"Switch between Demo and Full";
+    [self setTitle:[NSString stringWithFormat:@"%ld frames", (long)_frameTargetCount] ofButton:_frameTargetButton];
+    const BOOL globalMapper = [_sfmConfig[@"mapper"] isEqual:@"global"];
+    const BOOL shared = [_sfmConfig[@"shared_intrinsics"] boolValue];
+    NSString* method = globalMapper ? @"Global" : [_sfmConfig[@"matching"] isEqual:@"exhaustive"]
+                                               ? @"All pairs" : @"Sequential";
+    [self setTitle:[NSString stringWithFormat:@"SfM · %@%@", method, shared ? @"" : @" · per view"]
           ofButton:_sfmSettingsButton];
-    // Speed mode first, so a truncated label still shows it.
-    [self setTitle:[NSString stringWithFormat:@"3DGS %@ %@it %ldk SH%@ %@",
-                                              E2eSpeedMode(_optimizationConfig).uppercaseString,
-                                              _optimizationConfig[@"iterations"],
-                                              (long)([_optimizationConfig[@"gaussian_capacity"] integerValue] / 1000),
-                                              _optimizationConfig[@"sh_degree"],
-                                              [_optimizationConfig[@"density_strategy"] uppercaseString]]
+    _sfmSettingsButton.accessibilityValue = shared ? @"Shared intrinsics" : @"Per-image intrinsics";
+
+    // The adjacent button already identifies the trainer. Keep the speed
+    // mode, updates and point budget readable at compact phone widths.
+    NSString* mode = instant ? @"" : [E2eSpeedMode(_optimizationConfig).uppercaseString stringByAppendingString:@" · "];
+    NSNumber* updates = _optimizationConfig[@"iterations"];
+    NSNumber* capacity = _optimizationConfig[@"gaussian_capacity"];
+    [self setTitle:[NSString stringWithFormat:@"%@%@ steps · %@", mode, TrainingCount(updates), TrainingCount(capacity)]
           ofButton:_settingsButton];
+    _settingsButton.accessibilityValue =
+            [NSString stringWithFormat:@"%@%@ updates, %@ Gaussians, SH %@, %@", mode, updates, capacity,
+                                       _optimizationConfig[@"sh_degree"], _optimizationConfig[@"density_strategy"]];
     if (!_busy) {
         NSString* error = [manifest[@"last_error"] isKindOfClass:NSString.class] ? manifest[@"last_error"] : nil;
         _status.text = [NSString stringWithFormat:@"Run %@ | stage %@%@", manifest[@"run_id"], stage.uppercaseString,
@@ -496,13 +600,16 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     _importVideoButton.enabled = idle;
     _savedCaptureButton.enabled = idle;
     _frozenReplayButton.enabled = idle;
-    _presetButton.enabled = idle;
+    _trainerButton.enabled = idle;
+    _presetButton.enabled = idle && !instant;
     _frameTargetButton.enabled = idle;
     _sfmSettingsButton.enabled = idle;
     _settingsButton.enabled = idle;
     _extractButton.enabled = idle && [stage isEqualToString:@"extract"] && [manager fileExistsAtPath:_workspace.videoFile];
     _sfmButton.enabled = idle && [stage isEqualToString:@"sfm"] && E2eDirectoryHasFiles(_workspace.sourceImages);
-    _optimizeButton.enabled = idle && [stage isEqualToString:@"optimize"] &&
+    const BOOL complete = [stage isEqualToString:@"complete"];
+    [self setTitle:complete ? @"Retrain" : @"Optimize" ofButton:_optimizeButton];
+    _optimizeButton.enabled = idle && (complete || [stage isEqualToString:@"optimize"]) &&
                               [manager fileExistsAtPath:[_workspace.trainingSparse stringByAppendingPathComponent:@"images.bin"]];
     NSString* checkpoint = [_workspace.output stringByAppendingPathComponent:@"checkpoint.d3gs"];
     _viewButton.enabled = idle && ([stage isEqualToString:@"view"] || [stage isEqualToString:@"complete"]) &&
@@ -592,6 +699,29 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     }];
 }
 
+- (void)showTrainingMethods {
+    UIAlertController* sheet = [UIAlertController alertControllerWithTitle:@"Training method"
+                                                                  message:nil
+                                                           preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cross3DGS · Demo or Full"
+                                             style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
+        if (!IsInstant(self->_optimizationConfig)) return;
+        self->_optimizationConfig = [self configForPreset:self->_preset];
+        [self persistPendingConfiguration];
+        [self refresh];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"InstantGS · 999 updates"
+                                             style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
+        if (IsInstant(self->_optimizationConfig)) return;
+        self->_optimizationConfig = InstantConfig();
+        [self persistPendingConfiguration];
+        [self refresh];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = _trainerButton;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
 - (void)togglePreset {
     _preset = [_preset isEqualToString:@"demo"] ? @"full" : @"demo";
     _optimizationConfig = [self configForPreset:_preset];
@@ -665,19 +795,22 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
 }
 
 - (void)showOptimizationSettings {
+    const BOOL instant = IsInstant(_optimizationConfig);
+    NSString* message = instant ?
+            @"Updates and max Gaussians. Strict raster, SH3 and automatic density control. "
+            @"Large capacities can exhaust device memory." :
+            @"Updates, max Gaussians, SH degree (0-3), density (mcmc/fixed) and "
+            @"speed mode (fast, normal or quality). Large capacities can exhaust device memory.";
     UIAlertController* alert = [UIAlertController
-            alertControllerWithTitle:@"3DGS settings"
-                             message:@"Iterations, max Gaussians, SH degree (0-3), density (mcmc/fixed), speed "
-                                     @"mode (fast: fastest; quality: same result as without speedups; normal). "
-                                     @"Large capacities can exhaust device memory."
-                      preferredStyle:UIAlertControllerStyleAlert];
+            alertControllerWithTitle:instant ? @"InstantGS settings" : @"3DGS settings"
+                             message:message preferredStyle:UIAlertControllerStyleAlert];
     NSArray* placeholders = @[ @"Iterations", @"Max Gaussians", @"SH degree", @"Density strategy", @"Speed mode" ];
     NSArray* values = @[
         [_optimizationConfig[@"iterations"] stringValue], [_optimizationConfig[@"gaussian_capacity"] stringValue],
         [_optimizationConfig[@"sh_degree"] stringValue], _optimizationConfig[@"density_strategy"],
         E2eSpeedMode(_optimizationConfig)
     ];
-    for (NSUInteger index = 0; index < 5; index++) {
+    for (NSUInteger index = 0; index < (instant ? 2 : 5); index++) {
         [alert addTextFieldWithConfigurationHandler:^(UITextField* field) {
             field.placeholder = placeholders[index];
             field.text = values[index];
@@ -688,6 +821,18 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     [alert addAction:[UIAlertAction actionWithTitle:@"Apply" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
         const NSInteger iterations = alert.textFields[0].text.integerValue;
         const NSInteger capacity = alert.textFields[1].text.integerValue;
+        if (instant) {
+            if (iterations < kMinIterations || iterations > kMaxIterations || capacity < kMinCapacity ||
+                capacity > kMaxInstantCapacity) {
+                [self alert:@"Invalid" message:@"Updates 1-100000, Gaussians 10000-3000000"];
+                return;
+            }
+            self->_optimizationConfig[@"iterations"] = @(iterations);
+            self->_optimizationConfig[@"gaussian_capacity"] = @(capacity);
+            [self persistPendingConfiguration];
+            [self refresh];
+            return;
+        }
         const NSInteger sh = alert.textFields[2].text.integerValue;
         NSString* density = alert.textFields[3].text.lowercaseString;
         NSString* speedMode = alert.textFields[4].text.lowercaseString;
@@ -700,6 +845,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
             return;
         }
         self->_optimizationConfig = [@{
+            @"trainer" : @"cross3dgs",
             @"iterations" : @(iterations),
             @"gaussian_capacity" : @(capacity),
             @"sh_degree" : @(sh),
@@ -1409,35 +1555,79 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
     return static_cast<NSInteger>(names.size());
 }
 
+// A repeat uses the selected optimizer and the original, verified camera
+// registration. Never write to the source run or charge SfM time twice.
+- (void)retrainFrom:(E2eWorkspace*)source {
+    if ([self refuseWhileRunning]) return;
+    if ([self needsFreshRun]) [self switchToFreshRun];
+    E2eWorkspace* workspace = _workspace;
+    [self setBusy:YES message:@"Verifying registered images and cameras"];
+    [self runStage:^{
+        @try {
+            NSDictionary* previous = [workspace reuseRegistrationFrom:source];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_frameTargetCount = [previous[@"frame_target_count"] integerValue];
+                self->_sfmConfig = E2eSfmConfig(previous[@"sfm_config"]);
+                [self updateManifest:^(NSMutableDictionary* manifest) {
+                    for (NSString* key in @[ @"capture_id", @"frame_target_count", @"extracted_frames",
+                                             @"registered_images", @"mean_reprojection_error", @"position_prior_count",
+                                             @"gravity_prior_count", @"intrinsics_prior_present" ]) {
+                        if (previous[key]) manifest[key] = previous[key];
+                    }
+                    manifest[@"stage"] = @"optimize";
+                    manifest[@"auto_run_to_end"] = @YES;
+                    manifest[@"capture_source"] = @"saved_sfm_replay";
+                    manifest[@"selected_sfm_model"] = workspace.trainingSparse;
+                    manifest[@"sfm_config"] = self->_sfmConfig;
+                    NSMutableDictionary* config = [self optimizerConfigWithRegistration:previous[@"pipeline_config"]];
+                    config[@"sfm_reused_from_run"] = source.root.lastPathComponent;
+                    manifest[@"pipeline_config"] = config;
+                    for (NSString* stage in @[ @"extract", @"sfm" ]) {
+                        NSString* shot = previous[@"screenshots"][stage];
+                        manifest[@"screenshots"][stage] = shot;
+                        manifest[@"artifact_sha256"][shot] = previous[@"artifact_sha256"][shot];
+                    }
+                }];
+                [self runOptimization];
+            });
+        } @catch (NSException* exception) {
+            [self recordFailure:exception.reason ?: exception.name];
+            [self setBusy:NO message:nil];
+        }
+    }];
+}
+
 - (void)runOptimization {
+    if ([self.stage isEqualToString:@"complete"]) {
+        [self retrainFrom:_workspace];
+        return;
+    }
     if (![self.stage isEqualToString:@"optimize"]) return;
     [E2eTelemetry setStage:@"optimize"];
     @try {
         [_workspace requireEmpty:_workspace.output label:@"optimization"];
     } @catch (NSException* exception) {
         [self recordFailure:exception.reason];
-        [self refresh];
+        [self setBusy:NO message:nil];
         return;
     }
     [self updateManifest:^(NSMutableDictionary* manifest) {
         manifest[@"preset"] = self->_preset;
         manifest[@"optimization_config"] = [self->_optimizationConfig mutableCopy];
-        // What already ran keeps its record.
-        NSMutableDictionary* config = [[self pipelineConfig] mutableCopy];
-        NSDictionary* earlier = manifest[@"pipeline_config"];
-        for (NSString* key in earlier) {
-            if ([key hasPrefix:@"sfm"] || [key isEqualToString:@"capture_api"]) config[key] = earlier[key];
-        }
-        manifest[@"pipeline_config"] = config;
+        manifest[@"pipeline_config"] = [self optimizerConfigWithRegistration:manifest[@"pipeline_config"]];
         manifest[@"last_error"] = NSNull.null;
     }];
     auto& engine = cross3dgs_ios::Engine::instance();
     if (!engine.setTileBinCapacity(kTileBinCapacity)) {
         [self recordFailure:@"failed to set the tile-Gaussian pair budget"];
-        [self refresh];
+        [self setBusy:NO message:nil];
         return;
     }
     cross3dgs_ios::TrainingRequest request;
+    request.instantgs = IsInstant(_optimizationConfig);
+    if (request.instantgs && _optimizationConfig[@"pair_capacity"]) {
+        request.pair_capacity = [_optimizationConfig[@"pair_capacity"] unsignedIntValue];
+    }
     request.scene_dir = Std(_workspace.root);
     request.output_dir = Std(_workspace.output);
     request.iterations = static_cast<uint32_t>([_optimizationConfig[@"iterations"] integerValue]);
@@ -1454,12 +1644,13 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
     _progress.progress = 0;
     if (!engine.startTraining(request)) {
         [self recordFailure:@"optimizer already running or request invalid"];
-        [self refresh];
+        [self setBusy:NO message:nil];
         return;
     }
     _activeStages++;
-    [self setBusy:YES message:[NSString stringWithFormat:@"3DGS optimization: %u updates / %u max Gaussians",
-                                                         request.iterations, request.gaussian_capacity]];
+    NSString* trainer = request.instantgs ? @"InstantGS" : @"3DGS";
+    [self setBusy:YES message:[NSString stringWithFormat:@"%@ · %u updates / %u max Gaussians",
+                                                         trainer, request.iterations, request.gaussian_capacity]];
 }
 
 - (void)installEngineCallbacks {
@@ -1473,7 +1664,9 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
             E2eViewController* strongSelf = weakSelf;
             if (strongSelf == nil) return;
             strongSelf->_progress.progress = total > 0 ? (float)iteration / total : 0;
-            strongSelf->_status.text = [NSString stringWithFormat:@"3DGS optimization: %d/%d | loss %.6f | %.1f s", iteration, total, loss, seconds];
+            NSString* title = IsInstant(strongSelf->_optimizationConfig) ? @"InstantGS" : @"3DGS";
+            strongSelf->_status.text = [NSString stringWithFormat:@"%@ %d/%d | L1 %.6f | %.1f s",
+                                                                  title, iteration, total, loss, seconds];
             [strongSelf placeTrainingLabels];
             [strongSelf captureTrainingScreenshotAt:iteration total:total];
         });
@@ -1576,7 +1769,8 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
                 requiresEvidence
                         ? Std([workspace.output stringByAppendingPathComponent:@"splat_gravity_up.ply"])
                         : std::string(),
-                static_cast<uint32_t>([manifest[@"optimization_config"][@"sh_degree"] integerValue]));
+                static_cast<uint32_t>([manifest[@"optimization_config"][@"sh_degree"] integerValue]),
+                IsInstant(manifest[@"optimization_config"]));
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_viewerReady = ready;
             if (!ready) {
@@ -1832,9 +2026,11 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
     for (E2eWorkspace* run in runs) {
         NSDictionary* manifest = [run loadManifest];
-        NSString* title = [NSString stringWithFormat:@"%@ · %@ · %@ it", run.root.lastPathComponent,
-                                                     [manifest[@"preset"] uppercaseString],
-                                                     manifest[@"optimization_config"][@"iterations"]];
+        NSDictionary* training = manifest[@"optimization_config"];
+        NSString* method = IsInstant(training) ? @"InstantGS" :
+                [NSString stringWithFormat:@"%@ · %@", [manifest[@"preset"] uppercaseString], E2eSpeedMode(training)];
+        NSString* title = [NSString stringWithFormat:@"%@ · %@ · %@ it", run.root.lastPathComponent, method,
+                                                     training[@"iterations"]];
         [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
             [self openFinishedRun:run];
         }]];
@@ -1923,6 +2119,7 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
         [NSFileManager.defaultManager copyItemAtPath:path toPath:target error:nil];
         [self recordScreenshot:stage path:target];
     }
+    _frameTargetCount = [sourceManifest[@"frame_target_count"] integerValue];
     [self updateManifest:^(NSMutableDictionary* manifest) {
         manifest[@"capture_id"] = sourceManifest[@"capture_id"] ?: @"";
         manifest[@"auto_run_to_end"] = @YES;
@@ -2002,6 +2199,20 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
 - (void)configureAutomation {
     NSUserDefaults* args = NSUserDefaults.standardUserDefaults;
     NSString* documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+    NSString* reuse = [args stringForKey:@"reuse_sfm"];
+    if (reuse != nil) {
+        E2eWorkspace* source = ValidRunId(reuse)
+                ? [E2eWorkspace inspect:[_runsRoot stringByAppendingPathComponent:reuse]] : nil;
+        if ([self needsFreshRun]) {
+            [self alert:@"Retrain" message:@"Choose a new run ID for the result"];
+        } else if (!source || [source.root isEqual:_workspace.root]) {
+            [self recordFailure:@"Choose a different, completed source run for -reuse_sfm"];
+            [self refresh];
+        } else {
+            [self retrainFrom:source];
+        }
+        return;
+    }
     NSString* folder = [args stringForKey:@"image_folder"];
     if (folder.length > 0) {
         if (!folder.isAbsolutePath) folder = [documents stringByAppendingPathComponent:folder];

@@ -50,7 +50,7 @@ std::string ProjectionShader(size_t gaussian_capacity, uint32_t sh_degree,
                              bool byte_targets,
                              bool split_sh_rest,
                              bool enable_mip3d,
-                             bool exact_tile_cull) {
+                             bool exact_tile_cull, size_t viewer_sh_rows) {
     std::string source = R"(#version 450
 layout(local_size_x=256) in;
 struct CameraData { mat4 world_to_camera; vec4 intrinsics; uvec4 dims; uvec4 state; };
@@ -117,7 +117,11 @@ void main() {
     }
     vec3 mean = means.value[index].xyz;
     vec3 view = (camera.world_to_camera * vec4(mean, 1.0)).xyz;
+#ifdef INSTANTGS_NEAR
+    if (view.z <= INSTANTGS_NEAR) {
+#else
     if (view.z <= 0.01) {
+#endif
         projected.value[index] = vec4(0.0);
         tile_rect.value[index] = uvec4(0);
         gaussian_tile_counts.value[index]=0u;
@@ -153,7 +157,14 @@ void main() {
             (-fy*covariance_y*inv_z*inv_z)*row2;
     vec3 cov_t0 = covariance * t0;
     vec3 cov_t1 = covariance * t1;
+#ifdef INSTANTGS_NEAR
+    // Mirror the pixel filter and determinant compensation used during
+    // InstantGS training. The checkpoint holds unfiltered 3D Gaussians.
+    float raw_xx=dot(t0,cov_t0), xy=dot(t0,cov_t1), raw_yy=dot(t1,cov_t1);
+    float xx=raw_xx+0.1, yy=raw_yy+0.1;
+#else
     float xx=dot(t0,cov_t0)+(camera.state.w!=0u?0.075:0.3), xy=dot(t0,cov_t1), yy=dot(t1,cov_t1)+(camera.state.w!=0u?0.075:0.3);
+#endif
     float determinant=xx*yy-xy*xy;
     if (!(determinant > 0.0) || isnan(determinant) || isinf(determinant)) {
         projected.value[index] = vec4(0.0);
@@ -163,6 +174,10 @@ void main() {
     }
     vec3 inverse=vec3(yy,-xy,xx)/determinant;
     float opacity=scale_opacity.value[index].w;
+#ifdef INSTANTGS_NEAR
+    opacity *= sqrt(max(1e-6,raw_xx*raw_yy-xy*xy)/determinant);
+    opacity = min(opacity,255.0/256.0);
+#endif
     if(opacity<=0.00392156862745) {
         projected.value[index]=vec4(0.0);tile_rect.value[index]=uvec4(0);
         gaussian_tile_counts.value[index]=0u;return;
@@ -181,7 +196,7 @@ void main() {
         return;
     }
     projected.value[index]=vec4(screen,view.z,max(radii.x,radii.y));
-    conic_opacity.value[index]=vec4(inverse,scale_opacity.value[index].w);
+    conic_opacity.value[index]=vec4(inverse,opacity);
     vec3 color=vec3(0.5)+0.28209479177387814*sh_dc.value[index].xyz;
     uint active_degree=ACTIVE_SH;
     if (active_degree>0u) {
@@ -229,9 +244,6 @@ void main() {
         source=Replace(std::move(source),
             "float opacity=scale_opacity.value[index].w;",
             "float opacity=scale_opacity.value[index].w*mip_comp;");
-        source=Replace(std::move(source),
-            "conic_opacity.value[index]=vec4(inverse,scale_opacity.value[index].w);",
-            "conic_opacity.value[index]=vec4(inverse,opacity);");
     }
     if (flatten_camera_block) {
         // Adreno's shader compiler has already miscompiled partial accesses to
@@ -272,7 +284,29 @@ TARGET_FETCH_DEFINE)");
         source=Replace(std::move(source),"IGS_EDGE_BINDINGS","");
         source=Replace(std::move(source),"IGS_EDGE_ACCUM","");
     }
-    if (split_sh_rest) {
+    if (viewer_sh_rows) {
+        // Constant bindings avoid dynamic descriptor indexing on mobile.
+        const size_t pages = (gaussian_capacity + viewer_sh_rows - 1) / viewer_sh_rows;
+        const std::string rows = std::to_string(viewer_sh_rows) + "u";
+        std::string declarations;
+        std::string access = "uint index=(gaussian%" + rows + ")*12u+scalar/4u;\n"
+                             "    switch(gaussian/" + rows + ") {\n";
+        for (size_t page = 0; page < pages; ++page) {
+            const std::string suffix = std::to_string(page);
+            const std::string binding = std::to_string(page == 0 ? 5 : page + 10);
+            declarations += "layout(std430, binding=" + binding +
+                    ") readonly buffer RestPage" + suffix +
+                    " { vec4 value[]; } rest_page" + suffix + ";\n";
+            access += "    case " + suffix + "u: return rest_page" + suffix +
+                      ".value[index][scalar%4u];\n";
+        }
+        access += "    default: return 0.0;\n    }";
+        source = Replace(std::move(source),
+                "layout(std430, binding=5) readonly buffer ShRest { vec4 value[]; } sh_rest;",
+                declarations);
+        source = Replace(std::move(source),
+                "return sh_rest.value[SH_INDEX(gaussian,scalar/4u)][scalar%4u];", access);
+    } else if (split_sh_rest) {
         source=Replace(std::move(source),
             "layout(std430, binding=5) readonly buffer ShRest { vec4 value[]; } sh_rest;",
             "layout(std430, binding=5) readonly buffer ShRestA { vec4 value[]; } sh_rest;\n"
@@ -388,7 +422,11 @@ void main() {
                 float alpha=min(0.999,chunk_conic[i].w*exp(power));
                 if (alpha<0.00392156862745) continue;
                 float next_transmittance=transmittance*(1.0-alpha);
+#ifdef INSTANTGS_NEAR
+                if(transmittance<=1.0/8192.0) {
+#else
                 if(next_transmittance<0.0001) {
+#endif
                     terminal_index=base+i;
                     pixel_active=false;
                     atomicAdd(active_pixel_count,0xffffffffu);
