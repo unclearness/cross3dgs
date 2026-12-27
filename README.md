@@ -39,10 +39,10 @@ structure from motion, 3DGS training and free-view rendering. The code is
 dual-licensed under the GNU AGPL v3.0 or later and a commercial license
 (see [License](#license)).
 
-> **We ported [InstantGS](docs/instantgs.md) to Vulkan.** Run it with `--trainer instantgs`.
-> Across [all eight devices](docs/speedup.md#bicycle-on-eight-devices), training on
-> Mip-NeRF 360's *bicycle* takes **0.88–246.50 s**, a **50.31–130.85× speedup** over
-> [camera-ready Cross3DGS](https://github.com/unclearness/cross3dgs/tree/camera-ready) on the same device.
+> **Faster than the paper.** Our [Vulkan port of InstantGS](docs/instantgs.md)
+> delivers a **50.31–130.85× speedup** over [camera-ready Cross3DGS](https://github.com/unclearness/cross3dgs/tree/camera-ready)
+> on Mip-NeRF 360's *bicycle*. Training takes **0.88–246.50 s** across
+> [all eight devices](docs/speedup.md#bicycle-on-eight-devices). Try it with `--trainer instantgs`.
 
 ## BibTeX
 
