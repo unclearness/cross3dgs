@@ -21,37 +21,56 @@
 </p>
 
 This is the official implementation of the WACV 2027 workshop paper.
-**Cross3DGS** is a cross-vendor, cross-platform **3D Gaussian Splatting
-trainer** built on **Vulkan compute**, with no CUDA. The same C++20 core
-(Vulkan 1.1 / SPIR-V 1.3) trains on NVIDIA, AMD, and Intel GPUs on Windows and
-Linux, on Apple GPUs through MoltenVK on macOS and iOS, and on Arm Mali and
-Qualcomm Adreno GPUs on Android.
+**Cross3DGS** trains 3D Gaussian Splatting models with C++20 and Vulkan
+compute without a CUDA dependency. The standard trainer and InstantGS
+run on NVIDIA, AMD and Intel GPUs on Windows and Linux, Apple GPUs through
+MoltenVK on macOS and iOS, and Arm Mali and Qualcomm Adreno GPUs on Android.
+Each trainer uses one C++ core and one set of GLSL sources across platforms.
 
-The standard trainer selects an **execution schedule** before training.
-The paper evaluates 256 schedules. The current [catalog](libs/cross3dgs/src/schedule_ledger.cpp)
-contains 320, including the chunked raster backward variants. Feasibility
-rules check device limits, the workload and known driver failures. A fixed
-preference order selects a feasible implementation of the same optimizer
-update. Each run records the selected schedule in `bench.json`.
+## Training time compared with the paper
 
-[InstantGS](docs/instantgs.md) is a separate trainer with its own update
-schedule and GPU kernel selection. Use `--trainer instantgs` on the CLI.
-New captures on phones and tablets start with InstantGS.
-Its Vulkan 1.4 path on supported hardware leaves the standard trainer's
-Vulkan 1.1 target unchanged.
+The paper's Cross3DGS implementation averaged **153.0 seconds per scene**
+across seven Mip-NeRF 360 scenes on the **NVIDIA RTX PRO 6000 Blackwell Max-Q**.
+Both speedup and time saved use that camera-ready result as the baseline.
 
-The repository also contains **Android and iOS apps** that run the whole
-capture-to-view pipeline on the phone: AR capture, frame extraction, CPU
-COLMAP structure from motion, 3DGS training, and a free-view viewer. The code
-is dual-licensed under the GNU AGPL v3.0 or later and a commercial license
+| Trainer | Training time ↓ | Speedup vs. camera-ready | Time saved vs. camera-ready | PSNR ↑ |
+|---|---:|---:|---:|---:|
+| Cross3DGS ([camera-ready](https://github.com/unclearness/cross3dgs/tree/camera-ready)) | 153.0 s | 1.00× | — | 29.24 dB |
+| Cross3DGS `fast` | 99.346 s | **1.54×** | 35.07% | 29.34 dB |
+| [InstantGS](docs/instantgs.md) | **0.890 s** | **171.88×** | 99.42% | 28.63 dB |
+
+Cross3DGS `fast` retains the paper's 30,000 updates and MCMC refinement.
+InstantGS uses 999 multi-view updates at several resolutions. It finishes
+training in under a second on average, with lower PSNR on indoor scenes.
+Times exclude loading, pipeline setup, SfM, evaluation and export.
+
+On [bicycle across all eight devices](docs/speedup.md#bicycle-on-eight-devices),
+speedups over camera-ready ranged from **1.28× to 2.61×** for `fast`
+and **50.31× to 130.85×** for InstantGS.
+See the [per-scene results](docs/speedup.md#seven-scene-desktop-comparison)
+or use the [`camera-ready` branch](https://github.com/unclearness/cross3dgs/tree/camera-ready) to reproduce the paper.
+
+## Choosing a trainer
+
+- **Cross3DGS** is the CLI default. It selects an execution schedule
+  before training. The paper evaluates 256 schedules. The current
+  [catalog](libs/cross3dgs/src/schedule_ledger.cpp) contains 320. Device
+  limits, workload and known driver constraints determine which schedules
+  are feasible. A fixed preference order determines the final choice,
+  which the trainer records in `bench.json`.
+- **InstantGS** is the default for new captures on phones and tablets.
+  Select it on the CLI with `--trainer instantgs`. It uses its own
+  [GPU selection rules](docs/instantgs.md#gpu-execution) to choose
+  backward kernels and memory layouts. The training schedule stays the
+  same for a given preset and camera count. InstantGS can use Vulkan 1.4
+  and SPIR-V 1.6 where supported. The standard trainer targets Vulkan 1.1
+  and SPIR-V 1.3.
+
+The **Android and iOS apps** run the whole capture-to-view pipeline on
+the device, from AR capture and frame extraction through CPU COLMAP
+structure from motion, 3DGS training and free-view rendering. The code is
+dual-licensed under the GNU AGPL v3.0 or later and a commercial license
 (see [License](#license)).
-
-> **Faster than the paper.** `main` trains 26–62% faster than the camera-ready
-> version on the paper's eight device configurations, at the same PSNR, with
-> the default speed mode `fast` ([docs/speedup.md](docs/speedup.md)). To
-> reproduce the paper's numbers, use the
-> [`camera-ready`](https://github.com/unclearness/cross3dgs/tree/camera-ready)
-> branch.
 
 ## BibTeX
 
@@ -68,6 +87,8 @@ is dual-licensed under the GNU AGPL v3.0 or later and a commercial license
 
 ## Table of Contents
 
+- [Training time compared with the paper](#training-time-compared-with-the-paper)
+- [Choosing a trainer](#choosing-a-trainer)
 - [Requirements](#requirements)
 - [Clone](#clone)
 - [Build (desktop)](#build-desktop)

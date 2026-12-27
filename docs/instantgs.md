@@ -73,10 +73,9 @@ uv run python scripts/run_desktop.py --methods instantgs \
     --scenes $scenes --seeds 0 --output out/instantgs
 ```
 
-Each run scores the held-out images with the common evaluator. For a
-multi-scene speedup, divide the mean time of the baseline by the mean
-InstantGS time. Give each scene equal weight. This compares the complete
-training schedules, which differ in both updates and views per update.
+Each run scores the held-out images with the common evaluator. The
+[published comparisons](speedup.md#seven-scene-desktop-comparison) use
+the paper's camera-ready time as the reference for each device and scene.
 
 ## Input cameras
 
@@ -134,6 +133,43 @@ and `results.json` are preserved.
 - `--stream-train-targets` uploads the requested views for each batch.
   On POSIX systems `--map-images` can also store decoded images in
   temporary file-backed memory. This needs free storage during the run.
+
+## GPU execution
+
+Desktop, Android and iOS call the same [C++ trainer](../libs/cross3dgs_instant/src/trainer.cpp)
+and build kernels from the same [GLSL sources](../libs/cross3dgs_instant/shaders).
+Android JNI and the iOS capture app pass preview and cancellation callbacks
+through [`RunMobile`](../libs/cross3dgs_instant/src/run.cpp), which calls
+the same `Run` entry point as the desktop CLI.
+
+The [training schedule](../libs/cross3dgs_instant/src/schedule.cpp) determines
+which views, resolutions, SH degrees and density updates each step uses.
+Given the same options and training camera count, these choices are
+independent of the GPU. The batch size is capped by the number of available
+training cameras.
+
+The standard Cross3DGS trainer selects from a [catalog of 320 execution schedules](../libs/cross3dgs/src/schedule_ledger.cpp).
+InstantGS has its own selection rules. During setup it uses the device
+capabilities, image dimensions, memory limits and shader checks to select
+a raster backward implementation. These are fixed rules. Startup checks
+whether a path is supported and runs a matrix correctness test when
+eligible. It does not time all the variants to choose the fastest one.
+
+| Default backward path | When it is selected | Fields in `bench.json` |
+|---|---|---|
+| Cooperative matrix | The required matrix operations and float atomics are supported, buffers fit, and the matrix layout test passes | `cooperative_matrix: true` |
+| Subgroup queue | The device matches a supported subgroup configuration and the dispatch and storage limits allow it | `subgroup_backward: true` |
+| Scalar | The other paths are unavailable on a supported device | Both fields are `false` |
+
+For example, the RTX PRO 6000 used the cooperative matrix path in the
+bicycle benchmark. The Adreno 740 and Mali-G1 Ultra used the subgroup
+queue. The M5 Pro and iPhone 12 Pro used the scalar path.
+
+The [kernel rules](../libs/cross3dgs_instant/src/shader.h) also select
+subgroup widths, native float addition or compare-and-swap, and arithmetic
+variants for specific devices. The runtime can stream training targets or
+page storage buffers to fit the device. Inspect `backward_subgroup_size`,
+`gradient_cas`, `streamed_targets` and `paged_storage` in the same report.
 
 ## Platforms
 
