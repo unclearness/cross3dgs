@@ -27,50 +27,21 @@ run on NVIDIA, AMD and Intel GPUs on Windows and Linux, Apple GPUs through
 MoltenVK on macOS and iOS, and Arm Mali and Qualcomm Adreno GPUs on Android.
 Each trainer uses one C++ core and one set of GLSL sources across platforms.
 
-## Training time compared with the paper
-
-The paper's Cross3DGS implementation averaged **153.0 seconds per scene**
-across seven Mip-NeRF 360 scenes on the **NVIDIA RTX PRO 6000 Blackwell Max-Q**.
-Both speedup and time saved use that camera-ready result as the baseline.
-
-| Trainer | Training time ↓ | Speedup vs. camera-ready | Time saved vs. camera-ready | PSNR ↑ |
-|---|---:|---:|---:|---:|
-| Cross3DGS ([camera-ready](https://github.com/unclearness/cross3dgs/tree/camera-ready)) | 153.0 s | 1.00× | — | 29.24 dB |
-| Cross3DGS `fast` | 99.346 s | **1.54×** | 35.07% | 29.34 dB |
-| [InstantGS](docs/instantgs.md) | **0.890 s** | **171.88×** | 99.42% | 28.63 dB |
-
-Cross3DGS `fast` retains the paper's 30,000 updates and MCMC refinement.
-InstantGS uses 999 multi-view updates at several resolutions. It finishes
-training in under a second on average, with lower PSNR on indoor scenes.
-Times exclude loading, pipeline setup, SfM, evaluation and export.
-
-On [bicycle across all eight devices](docs/speedup.md#bicycle-on-eight-devices),
-speedups over camera-ready ranged from **1.28× to 2.61×** for `fast`
-and **50.31× to 130.85×** for InstantGS.
-See the [per-scene results](docs/speedup.md#seven-scene-desktop-comparison)
-or use the [`camera-ready` branch](https://github.com/unclearness/cross3dgs/tree/camera-ready) to reproduce the paper.
-
-## Choosing a trainer
-
-- **Cross3DGS** is the CLI default. It selects an execution schedule
-  before training. The paper evaluates 256 schedules. The current
-  [catalog](libs/cross3dgs/src/schedule_ledger.cpp) contains 320. Device
-  limits, workload and known driver constraints determine which schedules
-  are feasible. A fixed preference order determines the final choice,
-  which the trainer records in `bench.json`.
-- **InstantGS** is the default for new captures on phones and tablets.
-  Select it on the CLI with `--trainer instantgs`. It uses its own
-  [GPU selection rules](docs/instantgs.md#gpu-execution) to choose
-  backward kernels and memory layouts. The training schedule stays the
-  same for a given preset and camera count. InstantGS can use Vulkan 1.4
-  and SPIR-V 1.6 where supported. The standard trainer targets Vulkan 1.1
-  and SPIR-V 1.3.
+The standard trainer selects an **execution schedule** from a
+[catalog of 320 candidates](libs/cross3dgs/src/schedule_ledger.cpp).
+[InstantGS](docs/instantgs.md#gpu-execution) uses its own rules to select
+GPU kernels. Both trainers record their choices in `bench.json`.
 
 The **Android and iOS apps** run the whole capture-to-view pipeline on
 the device, from AR capture and frame extraction through CPU COLMAP
 structure from motion, 3DGS training and free-view rendering. The code is
 dual-licensed under the GNU AGPL v3.0 or later and a commercial license
 (see [License](#license)).
+
+> **Faster than the paper.** On [bicycle across all eight devices](docs/speedup.md#bicycle-on-eight-devices),
+> [InstantGS](docs/instantgs.md) takes **0.88–246.50 s** (**50.31–130.85×** speedup)
+> and Cross3DGS `fast` takes **89.88–7,303.19 s** (**1.28–2.61×** speedup)
+> compared with [camera-ready Cross3DGS](https://github.com/unclearness/cross3dgs/tree/camera-ready) on the same device.
 
 ## BibTeX
 
@@ -87,8 +58,6 @@ dual-licensed under the GNU AGPL v3.0 or later and a commercial license
 
 ## Table of Contents
 
-- [Training time compared with the paper](#training-time-compared-with-the-paper)
-- [Choosing a trainer](#choosing-a-trainer)
 - [Requirements](#requirements)
 - [Clone](#clone)
 - [Build (desktop)](#build-desktop)
@@ -247,8 +216,13 @@ render side by side. `--help` lists every option. `model.ply` uses the standard
 
 Select the multi-view [InstantGS trainer](docs/instantgs.md) with
 `--trainer instantgs` on the existing CLI. It uses the strict raster
-cutoff and 999 updates by default. The regular trainer and its three
-speed modes keep their existing defaults.
+cutoff and 999 updates by default. The CLI defaults to Cross3DGS `fast`,
+which retains the paper's 30,000 updates in the standard-quality preset.
+
+On the RTX PRO 6000, [mean training time per Mip-NeRF 360 scene](docs/speedup.md#seven-scene-desktop-comparison)
+fell from 153.0 s in the paper to 99.35 s with `fast` (1.54× speedup)
+and 0.890 s with InstantGS (171.88× speedup). InstantGS had lower PSNR
+on indoor scenes.
 
 ~~~powershell
 .\build\tools\train_cli\Release\cross_3dgs_train.exe --trainer instantgs `
