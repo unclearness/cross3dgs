@@ -107,3 +107,20 @@ xcrun devicectl device copy from --device <udid> \
       --domain-type appDataContainer --domain-identifier <bundle id> \
       --source Documents/out/bicycle/bench.json --destination bench.json
 ```
+
+## Scene smoke tests
+
+The standalone XCUITest project checks the training console and the capture
+app's trainer selection across a relaunch. Install both apps with InstantGS
+enabled first. The tests launch each app with a fresh output directory or
+run ID. They leave those test folders in Documents. No capture is recorded.
+
+From the repository root, use the same team and base bundle ID as the apps.
+The test runner needs its own development signature.
+
+```sh
+cmake -S ios/tests -B build-ios-tests -G Xcode -DCMAKE_SYSTEM_NAME=iOS \
+  -DCROSS_3DGS_IOS_TEAM="$TEAM" -DCROSS_3DGS_IOS_BUNDLE_ID="$BUNDLE"
+xcodebuild test -project build-ios-tests/SceneTests.xcodeproj -scheme SceneTests \
+  -destination "platform=iOS,id=$DEVICE" -allowProvisioningUpdates
+```
