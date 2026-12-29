@@ -473,30 +473,9 @@ void AppendTelemetryRow(const char* event) {
 
 - (BOOL)application:(UIApplication*)application
         didFinishLaunchingWithOptions:(NSDictionary*)launchOptions {
-    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    UIViewController* controller = [[UIViewController alloc] init];
-    UITextView* logView = [[UITextView alloc] initWithFrame:CGRectZero];
-    logView.editable = NO;
-    logView.backgroundColor = UIColor.blackColor;
-    logView.textColor = UIColor.greenColor;
-    logView.font = [UIFont monospacedSystemFontOfSize:9
-                                               weight:UIFontWeightRegular];
-    logView.translatesAutoresizingMaskIntoConstraints = NO;
-    [controller.view addSubview:logView];
-    [NSLayoutConstraint activateConstraints:@[
-        [logView.topAnchor constraintEqualToAnchor:controller.view
-                                                           .safeAreaLayoutGuide
-                                                           .topAnchor],
-        [logView.bottomAnchor constraintEqualToAnchor:controller.view
-                                                              .bottomAnchor],
-        [logView.leadingAnchor
-                constraintEqualToAnchor:controller.view.leadingAnchor],
-        [logView.trailingAnchor
-                constraintEqualToAnchor:controller.view.trailingAnchor],
-    ]];
-    self.logView = logView;
-    self.window.rootViewController = controller;
-    [self.window makeKeyAndVisible];
+    // The CLI, console and telemetry belong to the process. Reconnecting
+    // the window must not restart a run or truncate its output.
+    self.logView = [[UITextView alloc] initWithFrame:CGRectZero];
 
     // The bench must survive long unattended runs.
     application.idleTimerDisabled = YES;
@@ -585,20 +564,58 @@ void AppendTelemetryRow(const char* event) {
     std::thread([] { AppendTelemetryRow("memory_warning"); }).detach();
 }
 
-- (void)applicationWillResignActive:(UIApplication*)application {
+@end
+
+@interface TrainingSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property(strong, nonatomic) UIWindow* window;
+@end
+
+@implementation TrainingSceneDelegate
+- (void)scene:(UIScene*)scene
+        willConnectToSession:(UISceneSession*)session
+                     options:(UISceneConnectionOptions*)connectionOptions {
+    if (![scene isKindOfClass:UIWindowScene.class]) return;
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
+    UIViewController* controller = [[UIViewController alloc] init];
+    AppDelegate* app = (AppDelegate*)UIApplication.sharedApplication.delegate;
+    UITextView* logView = app.logView;
+    logView.editable = NO;
+    logView.backgroundColor = UIColor.blackColor;
+    logView.textColor = UIColor.greenColor;
+    logView.font = [UIFont monospacedSystemFontOfSize:9
+                                               weight:UIFontWeightRegular];
+    logView.translatesAutoresizingMaskIntoConstraints = NO;
+    [controller.view addSubview:logView];
+    [NSLayoutConstraint activateConstraints:@[
+        [logView.topAnchor constraintEqualToAnchor:controller.view
+                                                           .safeAreaLayoutGuide
+                                                           .topAnchor],
+        [logView.bottomAnchor constraintEqualToAnchor:controller.view
+                                                              .bottomAnchor],
+        [logView.leadingAnchor
+                constraintEqualToAnchor:controller.view.leadingAnchor],
+        [logView.trailingAnchor
+                constraintEqualToAnchor:controller.view.trailingAnchor],
+    ]];
+    self.window.rootViewController = controller;
+    [self.window makeKeyAndVisible];
+}
+
+- (void)sceneWillResignActive:(UIScene*)scene {
     printf("[app] lifecycle: will_resign_active\n");
     std::thread([] { AppendTelemetryRow("will_resign_active"); }).detach();
 }
 
-- (void)applicationDidEnterBackground:(UIApplication*)application {
+- (void)sceneDidEnterBackground:(UIScene*)scene {
     printf("[app] lifecycle: did_enter_background\n");
     AppendTelemetryRow("did_enter_background");
 }
 
-- (void)applicationDidBecomeActive:(UIApplication*)application {
+- (void)sceneDidBecomeActive:(UIScene*)scene {
     printf("[app] lifecycle: did_become_active\n");
-    if (self.screenBrightness >= 0.0) {
-        UIScreen.mainScreen.brightness = self.screenBrightness;
+    AppDelegate* app = (AppDelegate*)UIApplication.sharedApplication.delegate;
+    if (app.screenBrightness >= 0.0) {
+        self.window.windowScene.screen.brightness = app.screenBrightness;
     }
     std::thread([] { AppendTelemetryRow("did_become_active"); }).detach();
 }

@@ -3,16 +3,23 @@
 #import "E2eViewController.h"
 
 @interface E2eAppDelegate : UIResponder <UIApplicationDelegate>
-@property(strong, nonatomic) UIWindow* window;
 @end
 
 @implementation E2eAppDelegate
-- (BOOL)application:(UIApplication*)application
-        didFinishLaunchingWithOptions:(NSDictionary*)launchOptions {
-    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+@end
+
+@interface E2eSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property(strong, nonatomic) UIWindow* window;
+@end
+
+@implementation E2eSceneDelegate
+- (void)scene:(UIScene*)scene
+        willConnectToSession:(UISceneSession*)session
+                     options:(UISceneConnectionOptions*)connectionOptions {
+    if (![scene isKindOfClass:UIWindowScene.class]) return;
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
     self.window.rootViewController = [[E2eViewController alloc] init];
     [self.window makeKeyAndVisible];
-    return YES;
 }
 @end
 
