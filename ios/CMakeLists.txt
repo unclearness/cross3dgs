@@ -18,7 +18,8 @@ endif()
 # os_proc_available_memory needs iOS 13; empty-dict UILaunchScreen needs 14.
 set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum iOS version")
 
-project(cross3dgs_ios CXX C OBJC OBJCXX)
+project(cross3dgs_ios CXX C OBJC OBJCXX Swift)
+set(CMAKE_Swift_LANGUAGE_VERSION 6)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -54,8 +55,9 @@ endif()
 message(STATUS "MoltenVK (iOS): ${_mvk_lib}")
 
 add_executable(cross3dgs_ios MACOSX_BUNDLE
-    app/main.mm
-    app/AppDelegate.mm
+    ConsoleView.swift
+    app/TrainingApp.swift
+    app/TrainingRunner.mm
     # Platform-neutral Vulkan capability probe shared verbatim with the
     # Android app (the namespace name is historical).
     "${CROSS_3DGS_ROOT}/android/app/src/main/cpp/device_caps.cpp"
@@ -128,6 +130,7 @@ option(CROSS_3DGS_IOS_INCREASED_MEMORY_LIMIT
 set_target_properties(cross3dgs_ios PROPERTIES
     OUTPUT_NAME "cross3dgs"
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/app/Info.plist.in"
+    XCODE_ATTRIBUTE_SWIFT_OBJC_BRIDGING_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/app/TrainingRunner.h"
     XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${CROSS_3DGS_IOS_BUNDLE_ID}"
     XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1"
     XCODE_ATTRIBUTE_CLANG_ENABLE_OBJC_ARC "YES"
@@ -159,9 +162,14 @@ if(CROSS_3DGS_IOS_SFM_LIBRARY)
         COMMENT "Checking the iOS SfM archive against the current sources"
         VERBATIM)
     add_executable(cross3dgs_e2e_ios MACOSX_BUNDLE
-        "${_e2e_dir}/main.mm"
-        "${_e2e_dir}/E2eViewController.mm"
-        "${_e2e_dir}/E2eCaptureViewController.mm"
+        ConsoleView.swift
+        "${_e2e_dir}/CaptureApp.swift"
+        "${_e2e_dir}/Workspace.swift"
+        "${_e2e_dir}/Settings.swift"
+        "${_e2e_dir}/Camera.swift"
+        "${_e2e_dir}/Preview.swift"
+        "${_e2e_dir}/E2eSession.mm"
+        "${_e2e_dir}/E2eRecorder.mm"
         "${_e2e_dir}/E2eFrameExtractor.mm"
         "${_e2e_dir}/E2eProject.mm"
         "${_e2e_dir}/E2eTelemetry.mm"
@@ -205,6 +213,7 @@ if(CROSS_3DGS_IOS_SFM_LIBRARY)
     set_target_properties(cross3dgs_e2e_ios PROPERTIES
         OUTPUT_NAME "cross3dgs_e2e"
         MACOSX_BUNDLE_INFO_PLIST "${_e2e_dir}/Info.plist.in"
+        XCODE_ATTRIBUTE_SWIFT_OBJC_BRIDGING_HEADER "${_e2e_dir}/E2eSession.h"
         XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${CROSS_3DGS_IOS_BUNDLE_ID}.e2e"
         XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1"
         XCODE_ATTRIBUTE_CLANG_ENABLE_OBJC_ARC "YES"

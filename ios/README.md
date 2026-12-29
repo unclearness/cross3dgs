@@ -11,6 +11,11 @@ GPU through MoltenVK:
 \* Default; `-DCROSS_3DGS_IOS_BUNDLE_ID` changes it (the e2e app follows
 with `.e2e`), see [Build and install](#build-and-install).
 
+Both apps use Swift 6 and a single UIKit window scene on iOS 15 or later.
+The capture app uses SwiftUI for the workspace, project picker, recording
+controls and settings. The training app keeps a UIKit console. Objective-C++
+connects both interfaces to the shared C++ trainers.
+
 This page covers the training app. Prerequisites are listed in the
 [top-level README](../README.md#ios).
 

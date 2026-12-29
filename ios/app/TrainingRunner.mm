@@ -37,7 +37,7 @@
 //              per-sample). os_proc_available_memory() is recorded as
 //              available-memory telemetry only, never as a process peak.
 
-#import "AppDelegate.h"
+#import "TrainingRunner.h"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <mach/mach.h>
@@ -76,11 +76,6 @@ bool RunSelectedScheduleCpuOracle(const std::filesystem::path& output_dir,
                                   bool force_split_sh_rest_storage);
 }
 
-@interface AppDelegate ()
-@property(strong, nonatomic) UITextView* logView;
-// Negative: leave the system brightness alone.
-@property(nonatomic) double screenBrightness;
-@end
 
 namespace {
 
@@ -256,22 +251,11 @@ void AppendTelemetryRow(const char* event) {
 
 }  // namespace
 
-@implementation AppDelegate
+@implementation TrainingRunner
 
 - (void)appendLog:(NSString*)line {
     dispatch_async(dispatch_get_main_queue(), ^{
-      UITextView* view = self.logView;
-      if (view == nil) {
-          return;
-      }
-      NSString* updated = [view.text stringByAppendingString:line];
-      // Keep the on-screen tail bounded; the full log is in console.log.
-      const NSUInteger limit = 20000;
-      if (updated.length > limit) {
-          updated = [updated substringFromIndex:updated.length - limit];
-      }
-      view.text = updated;
-      [view scrollRangeToVisible:NSMakeRange(updated.length, 0)];
+        if (self.onLog) self.onLog(line);
     });
 }
 
@@ -292,7 +276,7 @@ void AppendTelemetryRow(const char* event) {
     NSString* log_path =
             [RunRootPath() stringByAppendingPathComponent:@"console.log"];
     FILE* log_file = fopen([log_path fileSystemRepresentation], "a");
-    AppDelegate* __weak weak_self = self;
+    TrainingRunner* __weak weak_self = self;
     std::thread([weak_self, read_fd, original, log_file] {
         std::vector<char> buffer(4096);
         for (;;) {
@@ -433,7 +417,7 @@ void AppendTelemetryRow(const char* event) {
         storage->push_back(SubstitutePlaceholders(Utf8(args[i])));
     }
     [self writeRunStatus:@"running" exitCode:-1];
-    AppDelegate* __weak weak_self = self;
+    TrainingRunner* __weak weak_self = self;
     std::thread([weak_self, storage, instant] {
         std::vector<char*> argv;
         argv.reserve(storage->size());
@@ -464,19 +448,15 @@ void AppendTelemetryRow(const char* event) {
             fprintf(stderr, "[run] uncaught non-standard exception\n");
         }
         printf("[run] finished exit_code=%d\n", exit_code);
-        AppDelegate* strong_self = weak_self;
+        TrainingRunner* strong_self = weak_self;
         if (strong_self != nil) {
             [strong_self writeRunStatus:@"finished" exitCode:exit_code];
         }
     }).detach();
 }
 
-- (BOOL)application:(UIApplication*)application
-        didFinishLaunchingWithOptions:(NSDictionary*)launchOptions {
-    // The CLI, console and telemetry belong to the process. Reconnecting
-    // the window must not restart a run or truncate its output.
-    self.logView = [[UITextView alloc] initWithFrame:CGRectZero];
-
+- (void)start {
+    UIApplication* application = UIApplication.sharedApplication;
     // The bench must survive long unattended runs.
     application.idleTimerDisabled = YES;
     [UIDevice currentDevice].batteryMonitoringEnabled = YES;
@@ -515,7 +495,6 @@ void AppendTelemetryRow(const char* event) {
         self.screenBrightness = std::clamp(
                 [args[brightness_index + 1] doubleValue], 0.0, 1.0);
         [args removeObjectsInRange:NSMakeRange(brightness_index, 2)];
-        UIScreen.mainScreen.brightness = self.screenBrightness;
     }
 
     [self startConsoleTee];
@@ -555,69 +534,20 @@ void AppendTelemetryRow(const char* event) {
                   [self startTrainingWithArgs:args];
               }
             });
-    return YES;
 }
 
-- (void)applicationDidReceiveMemoryWarning:(UIApplication*)application {
+- (void)memoryWarning {
     printf("[app] memory warning; available_memory=%zu phys_footprint=%lld\n",
            os_proc_available_memory(), PhysFootprintBytes());
     std::thread([] { AppendTelemetryRow("memory_warning"); }).detach();
 }
 
-@end
-
-@interface TrainingSceneDelegate : UIResponder <UIWindowSceneDelegate>
-@property(strong, nonatomic) UIWindow* window;
-@end
-
-@implementation TrainingSceneDelegate
-- (void)scene:(UIScene*)scene
-        willConnectToSession:(UISceneSession*)session
-                     options:(UISceneConnectionOptions*)connectionOptions {
-    if (![scene isKindOfClass:UIWindowScene.class]) return;
-    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
-    UIViewController* controller = [[UIViewController alloc] init];
-    AppDelegate* app = (AppDelegate*)UIApplication.sharedApplication.delegate;
-    UITextView* logView = app.logView;
-    logView.editable = NO;
-    logView.backgroundColor = UIColor.blackColor;
-    logView.textColor = UIColor.greenColor;
-    logView.font = [UIFont monospacedSystemFontOfSize:9
-                                               weight:UIFontWeightRegular];
-    logView.translatesAutoresizingMaskIntoConstraints = NO;
-    [controller.view addSubview:logView];
-    [NSLayoutConstraint activateConstraints:@[
-        [logView.topAnchor constraintEqualToAnchor:controller.view
-                                                           .safeAreaLayoutGuide
-                                                           .topAnchor],
-        [logView.bottomAnchor constraintEqualToAnchor:controller.view
-                                                              .bottomAnchor],
-        [logView.leadingAnchor
-                constraintEqualToAnchor:controller.view.leadingAnchor],
-        [logView.trailingAnchor
-                constraintEqualToAnchor:controller.view.trailingAnchor],
-    ]];
-    self.window.rootViewController = controller;
-    [self.window makeKeyAndVisible];
-}
-
-- (void)sceneWillResignActive:(UIScene*)scene {
-    printf("[app] lifecycle: will_resign_active\n");
-    std::thread([] { AppendTelemetryRow("will_resign_active"); }).detach();
-}
-
-- (void)sceneDidEnterBackground:(UIScene*)scene {
-    printf("[app] lifecycle: did_enter_background\n");
-    AppendTelemetryRow("did_enter_background");
-}
-
-- (void)sceneDidBecomeActive:(UIScene*)scene {
-    printf("[app] lifecycle: did_become_active\n");
-    AppDelegate* app = (AppDelegate*)UIApplication.sharedApplication.delegate;
-    if (app.screenBrightness >= 0.0) {
-        self.window.windowScene.screen.brightness = app.screenBrightness;
+- (void)recordLifecycle:(NSString*)event {
+    printf("[app] lifecycle: %s\n", event.UTF8String);
+    if ([event isEqualToString:@"did_enter_background"]) {
+        AppendTelemetryRow(event.UTF8String);
+    } else {
+        std::thread([event] { AppendTelemetryRow(event.UTF8String); }).detach();
     }
-    std::thread([] { AppendTelemetryRow("did_become_active"); }).detach();
 }
-
 @end

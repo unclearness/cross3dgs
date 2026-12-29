@@ -9,12 +9,11 @@
 // and gravity-aligned Y-up world equal ARCore's, so the downstream prior
 // derivation is unchanged. CoreMotion samples share the ARFrame clock
 // (seconds since boot), recorded as nanoseconds.
-#import "E2eCaptureViewController.h"
+#import "E2eRecorder.h"
 
 #import <ARKit/ARKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMotion/CoreMotion.h>
-#import <SceneKit/SceneKit.h>
 
 #include <atomic>
 
@@ -39,18 +38,14 @@ enum LiveEvidence : NSInteger { kLiveNone, kLivePending, kLiveDone, kLiveFailed 
 long long Ns(NSTimeInterval seconds) { return llround(seconds * 1e9); }
 }  // namespace
 
-@interface E2eCaptureViewController () <ARSessionDelegate>
+@interface E2eRecorder () <ARSessionDelegate>
 @end
 
-@implementation E2eCaptureViewController {
+@implementation E2eRecorder {
     NSString* _captureRoot;
-    void (^_completion)(E2eCaptureResult* _Nullable, NSString* _Nullable);
-    NSString* _initError;
+    __weak id<E2eRecordingDisplay> _display;
+    BOOL _finished;
     NSString* _lastStatus;
-    ARSCNView* _sceneView;
-    UILabel* _status;
-    UIButton* _record;
-    UIButton* _cancel;
     dispatch_queue_t _frameQueue;
 
     // Frame-queue state.
@@ -84,15 +79,13 @@ long long Ns(NSTimeInterval seconds) { return llround(seconds * 1e9); }
     NSLock* _sensorLock;
 }
 
-- (instancetype)initWithCaptureRoot:(NSString*)captureRoot
-                         completion:(void (^)(E2eCaptureResult* _Nullable, NSString* _Nullable))completion {
-    if ((self = [super initWithNibName:nil bundle:nil])) {
+- (instancetype)initWithCaptureRoot:(NSString*)captureRoot display:(id<E2eRecordingDisplay>)display {
+    if ((self = [super init])) {
+        _display = display;
         _captureRoot = [captureRoot copy];
-        _completion = [completion copy];
         _frameQueue = dispatch_queue_create("cross3dgs.capture.frames", DISPATCH_QUEUE_SERIAL);
         _poseLines = [NSMutableString string];
         _sensorLock = [[NSLock alloc] init];
-        self.modalPresentationStyle = UIModalPresentationFullScreen;
     }
     return self;
 }
@@ -101,101 +94,10 @@ long long Ns(NSTimeInterval seconds) { return llround(seconds * 1e9); }
     return [_captureRoot stringByAppendingPathComponent:name];
 }
 
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.view.backgroundColor = UIColor.blackColor;
-    NSArray* existing = [NSFileManager.defaultManager contentsOfDirectoryAtPath:_captureRoot error:nil];
-    if (existing == nil || existing.count != 0) {
-        _initError = @"capture output must be a new empty directory";
-        return;
-    }
-    _sceneView = [[ARSCNView alloc] initWithFrame:self.view.bounds];
-    _sceneView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    _sceneView.automaticallyUpdatesLighting = NO;
-    _sceneView.session.delegate = self;
-    _sceneView.session.delegateQueue = _frameQueue;
-    [self.view addSubview:_sceneView];
-
-    _status = [[UILabel alloc] init];
-    _status.textColor = UIColor.whiteColor;
-    _status.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
-    _status.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
-    _status.numberOfLines = 0;
-    _status.text = @"initializing";
-    _status.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:_status];
-
-    _record = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIButtonConfiguration* recordConfig = [UIButtonConfiguration filledButtonConfiguration];
-    recordConfig.title = @"Start recording";
-    _record.configuration = recordConfig;
-    [_record addTarget:self action:@selector(toggleRecording) forControlEvents:UIControlEventTouchUpInside];
-    _record.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:_record];
-
-    _cancel = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIButtonConfiguration* cancelConfig = [UIButtonConfiguration grayButtonConfiguration];
-    cancelConfig.title = @"Cancel";
-    _cancel.configuration = cancelConfig;
-    [_cancel addTarget:self action:@selector(cancelCapture) forControlEvents:UIControlEventTouchUpInside];
-    _cancel.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:_cancel];
-
-    UILayoutGuide* safe = self.view.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [_status.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
-        [_status.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
-        [_status.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-12],
-        [_record.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-24],
-        [_record.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor constant:50],
-        [_cancel.centerYAnchor constraintEqualToAnchor:_record.centerYAnchor],
-        [_cancel.trailingAnchor constraintEqualToAnchor:_record.leadingAnchor constant:-16],
-    ]];
-
-    if (!ARWorldTrackingConfiguration.isSupported) {
-        _initError = @"ARKit world tracking is not supported on this device";
-    }
-}
-
-- (void)viewDidAppear:(BOOL)animated {
-    [super viewDidAppear:animated];
-    if (_initError != nil) [self finishWith:nil message:_initError];
-}
-
-- (void)viewWillAppear:(BOOL)animated {
-    [super viewWillAppear:animated];
-    if (_initError != nil) return;
-    UIApplication.sharedApplication.idleTimerDisabled = YES;
-    ARWorldTrackingConfiguration* config = [[ARWorldTrackingConfiguration alloc] init];
-    // The recorded stream is the camera image itself. Like the Android
-    // capture (largest CPU image at 30 fps, typically 1920x1080), pick the
-    // largest format whose long side is at most the 1920-pixel extraction
-    // cap, preferring 30 fps among equal sizes.
-    ARVideoFormat* best = nil;
-    for (ARVideoFormat* format in ARWorldTrackingConfiguration.supportedVideoFormats) {
-        const CGSize size = format.imageResolution;
-        if (MAX(size.width, size.height) > 1920) continue;
-        if (best == nil) { best = format; continue; }
-        const double area = size.width * size.height;
-        const double bestArea = best.imageResolution.width * best.imageResolution.height;
-        if (area > bestArea ||
-            (area == bestArea && format.framesPerSecond == 30 && best.framesPerSecond != 30)) {
-            best = format;
-        }
-    }
-    if (best != nil) config.videoFormat = best;
-    config.autoFocusEnabled = YES;
-    config.worldAlignment = ARWorldAlignmentGravity;
-    _formatLine = [NSString stringWithFormat:
-            @"# camera_config image %.0fx%.0f fps %ld autofocus_enabled true world_alignment gravity",
-            config.videoFormat.imageResolution.width, config.videoFormat.imageResolution.height,
-            (long)config.videoFormat.framesPerSecond];
-    [_sceneView.session runWithConfiguration:config];
-}
-
-- (void)viewWillDisappear:(BOOL)animated {
-    [super viewWillDisappear:animated];
-    [_sceneView.session pause];
+- (void)attachSession:(ARSession*)session formatLine:(NSString*)formatLine {
+    _formatLine = [formatLine copy];
+    session.delegateQueue = _frameQueue;
+    session.delegate = self;
 }
 
 - (void)cancelCapture {
@@ -245,10 +147,7 @@ long long Ns(NSTimeInterval seconds) { return llround(seconds * 1e9); }
         self->_liveEvidenceState = kLiveNone;
         self->_liveEvidenceAbandoned = NO;
         self->_onLiveEvidence = nil;
-        UIButtonConfiguration* config = self->_record.configuration;
-        config.title = @"Stop recording";
-        config.baseBackgroundColor = UIColor.systemRedColor;
-        self->_record.configuration = config;
+        self->_display.phase = E2eRecordingPhaseRecording;
     });
 }
 
@@ -362,14 +261,14 @@ long long Ns(NSTimeInterval seconds) { return llround(seconds * 1e9); }
     }
     _lastStatus = [text copy];
     dispatch_async(dispatch_get_main_queue(), ^{
-        self->_status.text = text;
+        self->_display.status = text;
         if (liveEvidenceDue) [self saveLiveEvidence];
     });
 }
 
 - (void)session:(ARSession*)session didFailWithError:(NSError*)error {
     dispatch_async(dispatch_get_main_queue(), ^{
-        self->_status.text = [@"ARKit error: " stringByAppendingString:error.localizedDescription];
+        self->_display.status = [@"ARKit error: " stringByAppendingString:error.localizedDescription];
     });
 }
 
@@ -410,11 +309,7 @@ long long Ns(NSTimeInterval seconds) { return llround(seconds * 1e9); }
             stringByReplacingOccurrencesOfString:@"\n" withString:@"  "] ?: @"";
     [_writerInput markAsFinished];
     dispatch_async(dispatch_get_main_queue(), ^{
-        UIButtonConfiguration* config = self->_record.configuration;
-        config.title = @"Saving...";
-        self->_record.configuration = config;
-        self->_record.enabled = NO;
-        self->_cancel.enabled = NO;
+        self->_display.phase = E2eRecordingPhaseSaving;
     });
     [_writer finishWritingWithCompletionHandler:^{
         const BOOL written = self->_writer.status == AVAssetWriterStatusCompleted;
@@ -460,25 +355,12 @@ long long Ns(NSTimeInterval seconds) { return llround(seconds * 1e9); }
 // screen) and the overlays are drawn over it, after the status text just set
 // has been laid out.
 - (void)saveLiveEvidence {
-    if (_liveEvidenceAbandoned || _completion == nil) {
+    if (_liveEvidenceAbandoned || _finished) {
         [self finishLiveEvidence:NO];
         return;
     }
     _liveEvidenceState = kLivePending;
-    [self.view layoutIfNeeded];
-    UIImage* scene = [_sceneView snapshot];
-    UIView* root = self.view;
-    UIGraphicsImageRendererFormat* format = [UIGraphicsImageRendererFormat preferredFormat];
-    format.opaque = YES;
-    UIImage* shot = [[[UIGraphicsImageRenderer alloc] initWithBounds:root.bounds format:format]
-            imageWithActions:^(UIGraphicsImageRendererContext*) {
-                [UIColor.blackColor setFill];
-                UIRectFill(root.bounds);
-                [scene drawInRect:self->_sceneView.frame];
-                for (UIView* overlay in @[ self->_status, self->_record, self->_cancel ]) {
-                    if (!overlay.hidden) [overlay drawViewHierarchyInRect:overlay.frame afterScreenUpdates:YES];
-                }
-            }];
+    UIImage* shot = [_display captureSnapshot];
     CGImageRef image = CGImageRetain(shot.CGImage);
     NSString* path = [self path:@"capture.png"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -517,7 +399,7 @@ long long Ns(NSTimeInterval seconds) { return llround(seconds * 1e9); }
     }
     __block CGSize screen;
     dispatch_sync(dispatch_get_main_queue(), ^{
-        screen = self.view.bounds.size;
+        screen = [self->_display captureSize];
     });
     const CGFloat scale = UIScreen.mainScreen.scale;
     const CGSize output = CGSizeMake(MAX(screen.width * scale, CGImageGetWidth(frame)),
@@ -562,7 +444,7 @@ long long Ns(NSTimeInterval seconds) { return llround(seconds * 1e9); }
     // are converted from g to m/s^2 with Android's sign (+9.81 on +Z when
     // the phone lies face up); CoreMotion reports the opposite sign.
     const NSTimeInterval interval = 1.0 / 50.0;
-    __weak E2eCaptureViewController* weakSelf = self;
+    __weak E2eRecorder* weakSelf = self;
     if (_motion.accelerometerAvailable) {
         _motion.accelerometerUpdateInterval = interval;
         [_motion startAccelerometerUpdatesToQueue:_motionQueue withHandler:^(CMAccelerometerData* data, NSError*) {
@@ -637,24 +519,20 @@ long long Ns(NSTimeInterval seconds) { return llround(seconds * 1e9); }
 
 - (void)showMessage:(NSString*)message {
     dispatch_async(dispatch_get_main_queue(), ^{
-        self->_status.text = message;
+        self->_display.status = message;
     });
 }
 
 - (void)finishWith:(nullable E2eCaptureResult*)result message:(nullable NSString*)message {
+    if (_finished) return;
+    _finished = YES;
     if (result == nil) {
         // A live capture image of a discarded recording is not evidence.
         _liveEvidenceAbandoned = YES;
         _onLiveEvidence = nil;
         [NSFileManager.defaultManager removeItemAtPath:[self path:@"capture.png"] error:nil];
     }
-    UIApplication.sharedApplication.idleTimerDisabled = NO;
-    void (^completion)(E2eCaptureResult* _Nullable, NSString* _Nullable) = _completion;
-    _completion = nil;
-    if (completion == nil) return;
-    [self.presentingViewController dismissViewControllerAnimated:YES completion:^{
-        completion(result, message);
-    }];
+    [_display finishRecording:result message:message];
 }
 
 @end
