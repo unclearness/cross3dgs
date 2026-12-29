@@ -86,13 +86,17 @@ thermal state and battery.
 
 ## Use
 
-Tap **Capture**, walk slowly around the subject with the phone held so the
-subject stays in view, and tap **Stop recording**. The app then extracts
-frames, runs SfM, optimizes, and opens the viewer automatically (drag =
-rotate, pinch = zoom, two fingers = pan). **Run saved capture**, **Replay
-frozen SfM input**, **Open finished run**, **Import video** (from Photos or
-Files) and **SfM settings** behave as on Android. **Share
-PLY** sends `splat_gravity_up.ply` (world down rotated to +Y; `splat.ply` when
+Tap the trainer name to set the frame count, SfM method, intrinsics and
+training options. Tap **Apply** to keep the changes or **Cancel** to discard them.
+
+Tap **Capture** and **Start recording**, walk slowly around the subject,
+then tap **Stop recording**. The app extracts frames, runs SfM, trains and
+opens the viewer. Drag to rotate, pinch to zoom or drag with two fingers
+to pan. The viewfinder menu resets the view.
+
+Open **Projects** to import a video from Photos or Files, run a saved
+capture, replay frozen SfM input or open a finished run. The share button sends
+`splat_gravity_up.ply` (world down rotated to +Y; `splat.ply` when
 the run has no gravity priors) and `bench.json` through the share sheet (Files,
 AirDrop, …); the run directories are also visible in the Files app.
 
@@ -147,7 +151,7 @@ and shared intrinsics. Use `-sfm_matching exhaustive` for all 1,770 pairs.
 [InstantGS](../../docs/instantgs.md) is the default for new runs when
 built with `CROSS_3DGS_IOS_INSTANTGS=ON` (the default). It uses the
 registered pinhole cameras, 999 updates, a maximum of 2.4 million Gaussians
-and a batch pair capacity of 16,777,216. The settings dialog lets you
+and a batch pair capacity of 16,777,216. The settings sheet lets you
 change the update count and Gaussian capacity. The project records
 `optimization_config.trainer`. Projects without that field use Cross3DGS.
 Both trainers write `splat.ply` and `checkpoint.d3gs` for the same viewer.
@@ -156,8 +160,8 @@ Tap the training method button to switch trainers or pass
 without a trainer selects Cross3DGS.
 
 For Cross3DGS, `-speed_mode quality|normal|fast` sets the mode (default
-`fast`, see [../../docs/speedup.md](../../docs/speedup.md)); the 3DGS settings
-dialog has the same field, and `optimization_config.speed_mode` in the
+`fast`, see [../../docs/speedup.md](../../docs/speedup.md)); the settings
+sheet has the same field, and `optimization_config.speed_mode` in the
 manifest records it.
 `-sfm_mapper incremental|global`,
 `-sfm_matching sequential|exhaustive` and

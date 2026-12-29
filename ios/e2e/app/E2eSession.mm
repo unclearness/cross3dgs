@@ -29,10 +29,9 @@
 //                              A/Bs); recorded in pipeline_config
 //   -screen_brightness <0..1>  screen brightness set at launch and whenever
 //                              the app becomes active again (power runs)
-#import "E2eViewController.h"
+#import "E2eSession.h"
 
 #import <AVFoundation/AVFoundation.h>
-#import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include <algorithm>
@@ -42,7 +41,6 @@
 #include <sys/utsname.h>
 #include <vector>
 
-#import "E2eCaptureViewController.h"
 #include "E2eEngine.h"
 #include "cross3dgs/orbit_view.h"
 #import "E2eFrameExtractor.h"
@@ -59,11 +57,6 @@ constexpr NSInteger kTileBinCapacity = 2048;
 constexpr NSInteger kDefaultFrameTargetCount = 60;
 constexpr NSInteger kMinFrameTargetCount = 8;
 constexpr NSInteger kMaxFrameTargetCount = 240;
-constexpr NSInteger kMinIterations = 1;
-constexpr NSInteger kMaxIterations = 100000;
-constexpr NSInteger kMinCapacity = 10000;
-constexpr NSInteger kMaxCapacity = 2000000;
-constexpr NSInteger kMaxInstantCapacity = 3000000;
 #ifdef CROSS_3DGS_WITH_INSTANTGS
 constexpr BOOL kInstantAvailable = YES;
 #else
@@ -124,14 +117,6 @@ NSDictionary* E2eEnvironment(void) {
     };
 }
 
-// Shorten exact multiples only so custom settings keep their actual value.
-NSString* TrainingCount(NSNumber* number) {
-    const long value = static_cast<long>(number.integerValue);
-    if (value >= 1000000 && value % 1000000 == 0) return [NSString stringWithFormat:@"%ldM", value / 1000000];
-    if (value >= 1000 && value % 1000 == 0) return [NSString stringWithFormat:@"%ldk", value / 1000];
-    return number.stringValue;
-}
-
 BOOL ValidRunId(NSString* name) {
     NSCharacterSet* invalid = [[NSCharacterSet characterSetWithCharactersInString:
             @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"] invertedSet];
@@ -183,10 +168,10 @@ NSString* SfmStatus(NSString* caption) {
 enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTrainingShotDone, kTrainingShotFailed };
 }  // namespace
 
-@interface E2eViewController () <UIGestureRecognizerDelegate, PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
+@implementation E2eRunState
 @end
 
-@implementation E2eViewController {
+@implementation E2eSession {
     NSString* _storageRoot;
     NSString* _runsRoot;
     E2eCaptureStore* _captureStore;
@@ -196,29 +181,10 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     NSString* _preset;
     NSInteger _frameTargetCount;
     NSMutableDictionary* _optimizationConfig;
-    NSDictionary* _sfmConfig;  // E2eSfmConfig
+    NSDictionary<NSString*, id>* _sfmConfig;  // E2eSfmConfig
 
-    UILabel* _status;
-    UIButton* _captureButton;
-    UIButton* _extractButton;
-    UIButton* _sfmButton;
-    UIButton* _optimizeButton;
-    UIButton* _openFinishedButton;
-    UIButton* _importVideoButton;
-    UIButton* _savedCaptureButton;
-    UIButton* _frozenReplayButton;
-    UIButton* _trainerButton;
-    UIButton* _presetButton;
-    UIButton* _frameTargetButton;
-    UIButton* _sfmSettingsButton;
-    UIButton* _settingsButton;
-    UIButton* _viewButton;
-    UIButton* _resetViewButton;
-    UIButton* _cancelButton;
-    UIButton* _shareButton;
-    UIProgressView* _progress;
-    UIImageView* _surface;
-    UITextView* _log;
+    __weak id<E2eDisplay> _display;
+    __weak UIImageView* _surface;
     BOOL _busy;
 
     dispatch_queue_t _stageQueue;
@@ -232,8 +198,6 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     NSLock* _orbitLock;
     CGSize _surfaceSize;
     CGFloat _pinchStartZoom;
-    CGPoint _lastPan;
-    NSInteger _lastPanTouches;
 
     long long _optimizationStartedMs;
     // Main thread: the optimize screenshot taken during training, and what
@@ -252,6 +216,9 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     NSFileHandle* _logFile;
 }
 
+@synthesize preset = _preset, frameTargetCount = _frameTargetCount, sfmConfig = _sfmConfig;
+- (NSDictionary*)optimizationConfig { return _optimizationConfig; }
+
 #pragma mark - Lifecycle
 
 - (void)dealloc {
@@ -259,9 +226,9 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     cross3dgs_ios::Engine::instance().releaseViewer();
 }
 
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.view.backgroundColor = UIColor.systemBackgroundColor;
+- (void)startWithDisplay:(id<E2eDisplay>)display surface:(UIImageView*)surface {
+    _display = display;
+    _surface = surface;
     _stageQueue = dispatch_queue_create("cross3dgs.e2e.stage", DISPATCH_QUEUE_SERIAL);
     _viewerQueue = dispatch_queue_create("cross3dgs.e2e.viewer", DISPATCH_QUEUE_SERIAL);
     _orbitLock = [[NSLock alloc] init];
@@ -282,16 +249,6 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     if (!ValidRunId(requested)) requested = E2eUniqueId(@"run");
     NSString* launchPreset = [[args stringForKey:@"preset"] lowercaseString];
     if (![launchPreset isEqualToString:@"demo"] && ![launchPreset isEqualToString:@"full"]) launchPreset = nil;
-    if ([args objectForKey:@"screen_brightness"] != nil) {
-        const CGFloat brightness = std::clamp([args doubleForKey:@"screen_brightness"], 0.0, 1.0);
-        UIScreen.mainScreen.brightness = brightness;
-        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
-                                                        object:nil
-                                                         queue:NSOperationQueue.mainQueue
-                                                    usingBlock:^(NSNotification*) {
-                                                        UIScreen.mainScreen.brightness = brightness;
-                                                    }];
-    }
 
     _workspace = [E2eWorkspace openInRunsRoot:_runsRoot runId:requested];
     _manifest = [_workspace loadManifest];
@@ -363,7 +320,22 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
         [E2eTelemetry startWithFile:_workspace.telemetryFile stage:self.stage];
     }
 
-    [self buildUi];
+    NSMutableArray<UILabel*>* trainingLabels = [NSMutableArray array];
+    for (const std::string& caption : cross3dgs::TrainingPreviewLabels()) {
+        UILabel* label = [[UILabel alloc] init];
+        label.text = [NSString stringWithUTF8String:caption.c_str()];
+        label.font = [UIFont systemFontOfSize:13];
+        label.textColor = UIColor.whiteColor;
+        label.textAlignment = NSTextAlignmentCenter;
+        label.numberOfLines = 0;
+        label.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
+        label.layer.cornerRadius = 4;
+        label.clipsToBounds = YES;
+        label.hidden = YES;
+        [_surface addSubview:label];
+        [trainingLabels addObject:label];
+    }
+    _trainingLabels = trainingLabels;
     [self installEngineCallbacks];
     [self refresh];
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -371,9 +343,8 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     });
 }
 
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    const CGFloat scale = UIScreen.mainScreen.scale;
+- (void)resizeSurface {
+    const CGFloat scale = _surface.window.screen.scale ?: _surface.traitCollection.displayScale;
     const CGSize size = CGSizeMake(_surface.bounds.size.width * scale, _surface.bounds.size.height * scale);
     const BOOL changed = !CGSizeEqualToSize(size, _surfaceSize);
     _surfaceSize = size;
@@ -387,7 +358,6 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
         @"gaussian_capacity" : @([E2ePreset capacityForPreset:preset]),
         @"sh_degree" : @3,
         @"density_strategy" : @"mcmc",
-        // Independent of the preset; togglePreset carries it over.
         @"speed_mode" : E2eSpeedMode(_optimizationConfig),
     } mutableCopy];
 }
@@ -428,203 +398,37 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     }];
 }
 
-#pragma mark - UI
-
-- (UIButton*)button:(NSString*)title action:(SEL)action {
-    UIButtonConfiguration* config = [UIButtonConfiguration tintedButtonConfiguration];
-    config.title = title;
-    config.titleLineBreakMode = NSLineBreakByTruncatingTail;
-    config.contentInsets = NSDirectionalEdgeInsetsMake(6, 6, 6, 6);
-    config.titleTextAttributesTransformer = ^NSDictionary*(NSDictionary* attributes) {
-        NSMutableDictionary* updated = [attributes mutableCopy];
-        updated[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
-        return updated;
-    };
-    UIButton* button = [UIButton buttonWithConfiguration:config primaryAction:nil];
-    button.titleLabel.adjustsFontSizeToFitWidth = YES;
-    button.titleLabel.minimumScaleFactor = 0.85;
-    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
-    return button;
-}
-
-- (void)setTitle:(NSString*)title ofButton:(UIButton*)button {
-    UIButtonConfiguration* config = button.configuration;
-    config.title = title;
-    button.configuration = config;
-}
-
-- (UIStackView*)row:(NSArray<UIView*>*)views {
-    UIStackView* row = [[UIStackView alloc] initWithArrangedSubviews:views];
-    row.axis = UILayoutConstraintAxisHorizontal;
-    row.distribution = UIStackViewDistributionFillEqually;
-    row.spacing = 6;
-    return row;
-}
-
-- (void)buildUi {
-    _status = [[UILabel alloc] init];
-    _status.font = [UIFont systemFontOfSize:13];
-    // Three lines, so a long SfM caption (matching with thousands of pairs)
-    // wraps without losing its legend line.
-    _status.numberOfLines = 3;
-    _captureButton = [self button:@"Capture" action:@selector(startCapture)];
-    _extractButton = [self button:@"Extract" action:@selector(extractFrames)];
-    _sfmButton = [self button:@"SfM" action:@selector(runSfm)];
-    _optimizeButton = [self button:@"Optimize" action:@selector(runOptimization)];
-    _openFinishedButton = [self button:@"Open finished run" action:@selector(chooseFinishedRun)];
-    _importVideoButton = [self button:@"Import video" action:@selector(chooseVideo)];
-    _savedCaptureButton = [self button:@"Run saved capture" action:@selector(chooseSavedCapture)];
-    _frozenReplayButton = [self button:@"Replay frozen SfM input" action:@selector(chooseFrozenReplay)];
-#ifdef CROSS_3DGS_WITH_INSTANTGS
-    _trainerButton = [self button:@"" action:@selector(showTrainingMethods)];
-#endif
-    _presetButton = [self button:@"" action:@selector(togglePreset)];
-    _frameTargetButton = [self button:@"" action:@selector(showFrameTargetDialog)];
-    _sfmSettingsButton = [self button:@"" action:@selector(showSfmSettings)];
-    _settingsButton = [self button:@"" action:@selector(showOptimizationSettings)];
-    _viewButton = [self button:@"View result" action:@selector(prepareViewerAndRender)];
-    _resetViewButton = [self button:@"Reset view" action:@selector(resetView)];
-    _cancelButton = [self button:@"Cancel" action:@selector(cancelStage)];
-    _cancelButton.accessibilityLabel = @"Cancel stage";
-    _shareButton = [self button:@"Share PLY" action:@selector(sharePly)];
-    _progress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-
-    _surface = [[UIImageView alloc] init];
-    _surface.backgroundColor = UIColor.blackColor;
-    _surface.contentMode = UIViewContentModeScaleAspectFit;
-    _surface.userInteractionEnabled = YES;
-    _surface.clipsToBounds = YES;
-    UIPanGestureRecognizer* pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
-    pan.maximumNumberOfTouches = 2;
-    pan.delegate = self;
-    UIPinchGestureRecognizer* pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(handlePinch:)];
-    pinch.delegate = self;
-    [_surface addGestureRecognizer:pan];
-    [_surface addGestureRecognizer:pinch];
-    NSMutableArray<UILabel*>* trainingLabels = [NSMutableArray array];
-    for (const std::string& caption : cross3dgs::TrainingPreviewLabels()) {
-        UILabel* label = [[UILabel alloc] init];
-        label.text = [NSString stringWithUTF8String:caption.c_str()];
-        label.font = [UIFont systemFontOfSize:13];
-        label.textColor = UIColor.whiteColor;
-        label.textAlignment = NSTextAlignmentCenter;
-        label.numberOfLines = 0;
-        label.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
-        label.layer.cornerRadius = 4;
-        label.clipsToBounds = YES;
-        label.hidden = YES;
-        [_surface addSubview:label];
-        [trainingLabels addObject:label];
-    }
-    _trainingLabels = trainingLabels;
-
-    _log = [[UITextView alloc] init];
-    _log.editable = NO;
-    _log.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
-    _log.backgroundColor = UIColor.secondarySystemBackgroundColor;
-
-    UIStackView* stack = [[UIStackView alloc] initWithArrangedSubviews:@[
-        _status,
-        [self row:@[ _captureButton, _extractButton, _sfmButton, _optimizeButton ]],
-        [self row:@[ _importVideoButton, _openFinishedButton ]],
-        [self row:@[ _savedCaptureButton, _frozenReplayButton ]],
-#ifdef CROSS_3DGS_WITH_INSTANTGS
-        [self row:@[ _trainerButton, _presetButton, _frameTargetButton ]],
-#else
-        [self row:@[ _presetButton, _frameTargetButton ]],
-#endif
-        [self row:@[ _sfmSettingsButton, _settingsButton ]],
-        _progress,
-        _surface,
-        [self row:@[ _viewButton, _resetViewButton, _cancelButton, _shareButton ]],
-        _log,
-    ]];
-    stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 6;
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:stack];
-    UILayoutGuide* safe = self.view.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
-        [stack.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-8],
-        [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:10],
-        [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-10],
-        [_log.heightAnchor constraintEqualToAnchor:_surface.heightAnchor multiplier:0.5],
-    ]];
-    [_surface setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisVertical];
-    [_surface setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
-                                              forAxis:UILayoutConstraintAxisVertical];
-}
-
 - (void)refresh {
     NSDictionary* manifest;
     @synchronized(self) {
         manifest = [_manifest copy];
     }
     NSString* stage = manifest[@"stage"];
-    const BOOL instant = IsInstant(_optimizationConfig);
-    if (_trainerButton) {
-        [self setTitle:instant ? @"InstantGS" : @"Cross3DGS" ofButton:_trainerButton];
-        _trainerButton.accessibilityHint = @"Change training method";
-    }
-    [self setTitle:instant ? @"Strict" : _preset.capitalizedString ofButton:_presetButton];
-    _presetButton.accessibilityHint = instant ? @"Strict rasterization" : @"Switch between Demo and Full";
-    [self setTitle:[NSString stringWithFormat:@"%ld frames", (long)_frameTargetCount] ofButton:_frameTargetButton];
-    const BOOL globalMapper = [_sfmConfig[@"mapper"] isEqual:@"global"];
-    const BOOL shared = [_sfmConfig[@"shared_intrinsics"] boolValue];
-    NSString* method = globalMapper ? @"Global" : [_sfmConfig[@"matching"] isEqual:@"exhaustive"]
-                                               ? @"All pairs" : @"Sequential";
-    [self setTitle:[NSString stringWithFormat:@"SfM · %@%@", method, shared ? @"" : @" · per view"]
-          ofButton:_sfmSettingsButton];
-    _sfmSettingsButton.accessibilityValue = shared ? @"Shared intrinsics" : @"Per-image intrinsics";
-
-    // The adjacent button already identifies the trainer. Keep the speed
-    // mode, updates and point budget readable at compact phone widths.
-    NSString* mode = instant ? @"" : [E2eSpeedMode(_optimizationConfig).uppercaseString stringByAppendingString:@" · "];
-    NSNumber* updates = _optimizationConfig[@"iterations"];
-    NSNumber* capacity = _optimizationConfig[@"gaussian_capacity"];
-    [self setTitle:[NSString stringWithFormat:@"%@%@ steps · %@", mode, TrainingCount(updates), TrainingCount(capacity)]
-          ofButton:_settingsButton];
-    _settingsButton.accessibilityValue =
-            [NSString stringWithFormat:@"%@%@ updates, %@ Gaussians, SH %@, %@", mode, updates, capacity,
-                                       _optimizationConfig[@"sh_degree"], _optimizationConfig[@"density_strategy"]];
+    E2eRunState* state = [E2eRunState new];
+    state.stage = stage;
+    state.runID = manifest[@"run_id"];
+    state.busy = _busy;
     if (!_busy) {
-        NSString* error = [manifest[@"last_error"] isKindOfClass:NSString.class] ? manifest[@"last_error"] : nil;
-        _status.text = [NSString stringWithFormat:@"Run %@ | stage %@%@", manifest[@"run_id"], stage.uppercaseString,
-                                                  error ? [@" | " stringByAppendingString:error] : @""];
+        _display.status = [manifest[@"last_error"] isKindOfClass:NSString.class] ? manifest[@"last_error"] : @"";
     }
     NSFileManager* manager = NSFileManager.defaultManager;
-    const BOOL idle = !_busy;
-    _captureButton.enabled = idle;
-    _openFinishedButton.enabled = idle;
-    _importVideoButton.enabled = idle;
-    _savedCaptureButton.enabled = idle;
-    _frozenReplayButton.enabled = idle;
-    _trainerButton.enabled = idle;
-    _presetButton.enabled = idle && !instant;
-    _frameTargetButton.enabled = idle;
-    _sfmSettingsButton.enabled = idle;
-    _settingsButton.enabled = idle;
-    _extractButton.enabled = idle && [stage isEqualToString:@"extract"] && [manager fileExistsAtPath:_workspace.videoFile];
-    _sfmButton.enabled = idle && [stage isEqualToString:@"sfm"] && E2eDirectoryHasFiles(_workspace.sourceImages);
-    const BOOL complete = [stage isEqualToString:@"complete"];
-    [self setTitle:complete ? @"Retrain" : @"Optimize" ofButton:_optimizeButton];
-    _optimizeButton.enabled = idle && (complete || [stage isEqualToString:@"optimize"]) &&
-                              [manager fileExistsAtPath:[_workspace.trainingSparse stringByAppendingPathComponent:@"images.bin"]];
-    NSString* checkpoint = [_workspace.output stringByAppendingPathComponent:@"checkpoint.d3gs"];
-    _viewButton.enabled = idle && ([stage isEqualToString:@"view"] || [stage isEqualToString:@"complete"]) &&
-                          [manager fileExistsAtPath:checkpoint];
-    _shareButton.enabled = [manager fileExistsAtPath:[_workspace.output stringByAppendingPathComponent:@"splat.ply"]];
-    _cancelButton.enabled = _busy;
+    state.canExtract = [stage isEqual:@"extract"] && [manager fileExistsAtPath:_workspace.videoFile];
+    state.canMap = [stage isEqual:@"sfm"] && E2eDirectoryHasFiles(_workspace.sourceImages);
+    BOOL complete = [stage isEqual:@"complete"];
+    state.canOptimize = (complete || [stage isEqual:@"optimize"]) &&
+            [manager fileExistsAtPath:[_workspace.trainingSparse stringByAppendingPathComponent:@"images.bin"]];
+    state.canView = (complete || [stage isEqual:@"view"]) &&
+            [manager fileExistsAtPath:[_workspace.output stringByAppendingPathComponent:@"checkpoint.d3gs"]];
+    state.canShare = [manager fileExistsAtPath:[_workspace.output stringByAppendingPathComponent:@"splat.ply"]];
+    [_display refresh:state];
 }
 
 - (void)setBusy:(BOOL)busy message:(nullable NSString*)message {
     void (^apply)(void) = ^{
         self->_busy = busy;
-        if (message != nil) self->_status.text = message;
         UIApplication.sharedApplication.idleTimerDisabled = busy;
         [self refresh];
-        if (message != nil && busy) self->_status.text = message;
+        if (message != nil) self->_display.status = message;
     };
     if (NSThread.isMainThread) apply(); else dispatch_async(dispatch_get_main_queue(), apply);
 }
@@ -649,10 +453,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     }
     NSLog(@"%@", line);
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSString* text = [self->_log.text stringByAppendingString:stamped];
-        if (text.length > 60000) text = [text substringFromIndex:text.length - 50000];
-        self->_log.text = text;
-        [self->_log scrollRangeToVisible:NSMakeRange(text.length - 1, 1)];
+        [self->_display appendLog:stamped];
     });
 }
 
@@ -667,11 +468,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
 }
 
 - (void)alert:(NSString*)title message:(NSString*)message {
-    UIAlertController* alert = [UIAlertController alertControllerWithTitle:title
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+    [_display alert:title message:message];
 }
 
 - (BOOL)refuseWhileRunning {
@@ -699,163 +496,21 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     }];
 }
 
-- (void)showTrainingMethods {
-    UIAlertController* sheet = [UIAlertController alertControllerWithTitle:@"Training method"
-                                                                  message:nil
-                                                           preferredStyle:UIAlertControllerStyleActionSheet];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cross3DGS · Demo or Full"
-                                             style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
-        if (!IsInstant(self->_optimizationConfig)) return;
-        self->_optimizationConfig = [self configForPreset:self->_preset];
-        [self persistPendingConfiguration];
-        [self refresh];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"InstantGS · 999 updates"
-                                             style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
-        if (IsInstant(self->_optimizationConfig)) return;
-        self->_optimizationConfig = InstantConfig();
-        [self persistPendingConfiguration];
-        [self refresh];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = _trainerButton;
-    [self presentViewController:sheet animated:YES completion:nil];
+- (BOOL)instantAvailable { return kInstantAvailable; }
+
+- (NSDictionary*)defaultsForPreset:(NSString*)preset {
+    return [preset isEqual:@"instantgs"] ? InstantConfig() : [self configForPreset:preset];
 }
 
-- (void)togglePreset {
-    _preset = [_preset isEqualToString:@"demo"] ? @"full" : @"demo";
-    _optimizationConfig = [self configForPreset:_preset];
+- (void)applyPreset:(NSString*)preset frames:(NSInteger)frames
+       optimization:(NSDictionary*)optimization sfm:(NSDictionary*)sfm {
+    if ([self refuseWhileRunning]) return;
+    _preset = [preset copy];
+    _frameTargetCount = frames;
+    _optimizationConfig = [optimization mutableCopy];
+    _sfmConfig = E2eSfmConfig(sfm);
     [self persistPendingConfiguration];
     [self refresh];
-}
-
-- (void)showFrameTargetDialog {
-    UIAlertController* alert = [UIAlertController
-            alertControllerWithTitle:@"Frames to extract"
-                             message:[NSString stringWithFormat:@"Enter %ld-%ld. Each target decodes two candidates "
-                                                                @"and keeps the sharper frame.",
-                                                                (long)kMinFrameTargetCount, (long)kMaxFrameTargetCount]
-                      preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField* field) {
-        field.keyboardType = UIKeyboardTypeNumberPad;
-        field.text = [@(self->_frameTargetCount) stringValue];
-    }];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Apply" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
-        const NSInteger value = alert.textFields[0].text.integerValue;
-        if (value < kMinFrameTargetCount || value > kMaxFrameTargetCount) {
-            [self alert:@"Invalid" message:@"Frame count out of range"];
-            return;
-        }
-        self->_frameTargetCount = value;
-        [self persistPendingConfiguration];
-        [self refresh];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-// One sheet per question: the mapper with its matching, then the intrinsics.
-- (void)showSfmSettings {
-    UIAlertController* sheet = [UIAlertController
-            alertControllerWithTitle:@"SfM settings"
-                             message:@"Sequential matches each frame with frames nearby in time (fast); brute force "
-                                     @"matches every pair (slow)."
-                      preferredStyle:UIAlertControllerStyleActionSheet];
-    NSArray<NSArray<NSString*>*>* choices = @[
-        @[ @"Incremental, sequential matching", @"incremental", @"sequential" ],
-        @[ @"Incremental, brute-force matching", @"incremental", @"exhaustive" ],
-        @[ @"Global", @"global", _sfmConfig[@"matching"] ],
-    ];
-    for (NSArray<NSString*>* choice in choices) {
-        const BOOL selected = [choice[1] isEqualToString:_sfmConfig[@"mapper"]] &&
-                              [choice[2] isEqualToString:_sfmConfig[@"matching"]];
-        NSString* title = selected ? [@"✓ " stringByAppendingString:choice[0]] : choice[0];
-        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
-            [self setSfmValues:@{ @"mapper" : choice[1], @"matching" : choice[2] }];
-        }]];
-    }
-    const BOOL shared = [_sfmConfig[@"shared_intrinsics"] boolValue];
-    [sheet addAction:[UIAlertAction actionWithTitle:shared ? @"Shared intrinsics: ON (tap to turn off)"
-                                                           : @"Shared intrinsics: OFF (tap to turn on)"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction*) {
-        [self setSfmValues:@{ @"shared_intrinsics" : @(!shared) }];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = _sfmSettingsButton;
-    [self presentViewController:sheet animated:YES completion:nil];
-}
-
-- (void)setSfmValues:(NSDictionary*)values {
-    NSMutableDictionary* config = [_sfmConfig mutableCopy];
-    [config addEntriesFromDictionary:values];
-    _sfmConfig = E2eSfmConfig(config);
-    [self persistPendingConfiguration];
-    [self refresh];
-}
-
-- (void)showOptimizationSettings {
-    const BOOL instant = IsInstant(_optimizationConfig);
-    NSString* message = instant ?
-            @"Updates and max Gaussians. Strict raster, SH3 and automatic density control. "
-            @"Large capacities can exhaust device memory." :
-            @"Updates, max Gaussians, SH degree (0-3), density (mcmc/fixed) and "
-            @"speed mode (fast, normal or quality). Large capacities can exhaust device memory.";
-    UIAlertController* alert = [UIAlertController
-            alertControllerWithTitle:instant ? @"InstantGS settings" : @"3DGS settings"
-                             message:message preferredStyle:UIAlertControllerStyleAlert];
-    NSArray* placeholders = @[ @"Iterations", @"Max Gaussians", @"SH degree", @"Density strategy", @"Speed mode" ];
-    NSArray* values = @[
-        [_optimizationConfig[@"iterations"] stringValue], [_optimizationConfig[@"gaussian_capacity"] stringValue],
-        [_optimizationConfig[@"sh_degree"] stringValue], _optimizationConfig[@"density_strategy"],
-        E2eSpeedMode(_optimizationConfig)
-    ];
-    for (NSUInteger index = 0; index < (instant ? 2 : 5); index++) {
-        [alert addTextFieldWithConfigurationHandler:^(UITextField* field) {
-            field.placeholder = placeholders[index];
-            field.text = values[index];
-            field.keyboardType = index < 3 ? UIKeyboardTypeNumberPad : UIKeyboardTypeASCIICapable;
-        }];
-    }
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Apply" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
-        const NSInteger iterations = alert.textFields[0].text.integerValue;
-        const NSInteger capacity = alert.textFields[1].text.integerValue;
-        if (instant) {
-            if (iterations < kMinIterations || iterations > kMaxIterations || capacity < kMinCapacity ||
-                capacity > kMaxInstantCapacity) {
-                [self alert:@"Invalid" message:@"Updates 1-100000, Gaussians 10000-3000000"];
-                return;
-            }
-            self->_optimizationConfig[@"iterations"] = @(iterations);
-            self->_optimizationConfig[@"gaussian_capacity"] = @(capacity);
-            [self persistPendingConfiguration];
-            [self refresh];
-            return;
-        }
-        const NSInteger sh = alert.textFields[2].text.integerValue;
-        NSString* density = alert.textFields[3].text.lowercaseString;
-        NSString* speedMode = alert.textFields[4].text.lowercaseString;
-        if (iterations < kMinIterations || iterations > kMaxIterations || capacity < kMinCapacity ||
-            capacity > kMaxCapacity || sh < 0 || sh > 3 ||
-            !([density isEqualToString:@"mcmc"] || [density isEqualToString:@"fixed"]) ||
-            ![E2eSpeedModes() containsObject:speedMode]) {
-            [self alert:@"Invalid"
-                message:@"Iterations 1-100000, Gaussians 10000-2000000, SH 0-3, mcmc|fixed, fast|normal|quality"];
-            return;
-        }
-        self->_optimizationConfig = [@{
-            @"trainer" : @"cross3dgs",
-            @"iterations" : @(iterations),
-            @"gaussian_capacity" : @(capacity),
-            @"sh_degree" : @(sh),
-            @"density_strategy" : density,
-            @"speed_mode" : speedMode,
-        } mutableCopy];
-        [self persistPendingConfiguration];
-        [self refresh];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
 }
 
 #pragma mark - Run selection
@@ -875,8 +530,8 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     }
     [E2eTelemetry startWithFile:workspace.telemetryFile stage:@"capture"];
     _viewerReady = false;
-    _progress.progress = 0;
-    _log.text = @"";
+    _display.progress = 0;
+    [_display clearLog];
     _surface.image = nil;
 }
 
@@ -909,55 +564,18 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
 
 #pragma mark - Capture
 
-- (void)startCapture {
-    if ([self refuseWhileRunning]) return;
-    E2eCaptureRecord* capture = [_captureStore create];
+- (E2eCaptureRecord*)createCapture {
     [E2eTelemetry setStage:@"capture"];
-    __weak E2eViewController* weakSelf = self;
-    E2eCaptureViewController* controller = [[E2eCaptureViewController alloc]
-            initWithCaptureRoot:capture.root
-                     completion:^(E2eCaptureResult* result, NSString* error) {
-                         if (result == nil) {
-                             if (error != nil) [weakSelf alert:@"Capture failed" message:error];
-                             return;
-                         }
-                         [weakSelf beginRunFromCapture:capture source:@"on_device_arkit_capture" result:result];
-                     }];
-    [self presentViewController:controller animated:YES completion:nil];
+    return [_captureStore create];
+}
+
+- (void)useCapture:(E2eCaptureRecord*)record result:(E2eCaptureResult*)result {
+    [self beginRunFromCapture:record source:result ? @"on_device_arkit_capture" : @"saved_capture" result:result];
 }
 
 #pragma mark - Video import
 
-- (void)chooseVideo {
-    if ([self refuseWhileRunning]) return;
-    UIAlertController* sheet = [UIAlertController alertControllerWithTitle:@"Import video"
-                                                                   message:nil
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Photos" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
-        PHPickerConfiguration* config = [[PHPickerConfiguration alloc] init];
-        config.filter = PHPickerFilter.videosFilter;
-        config.selectionLimit = 1;
-        // The original file: transcoding would cost time, quality and metadata.
-        config.preferredAssetRepresentationMode = PHPickerConfigurationAssetRepresentationModeCurrent;
-        PHPickerViewController* picker = [[PHPickerViewController alloc] initWithConfiguration:config];
-        picker.delegate = self;
-        [self presentViewController:picker animated:YES completion:nil];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Files" style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
-        UIDocumentPickerViewController* picker =
-                [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[ UTTypeMovie ] asCopy:YES];
-        picker.delegate = self;
-        [self presentViewController:picker animated:YES completion:nil];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = _importVideoButton;
-    [self presentViewController:sheet animated:YES completion:nil];
-}
-
-- (void)picker:(PHPickerViewController*)picker didFinishPicking:(NSArray<PHPickerResult*>*)results {
-    [picker dismissViewControllerAnimated:YES completion:nil];
-    NSItemProvider* provider = results.firstObject.itemProvider;
-    if (provider == nil) return;
+- (void)importVideoFromProvider:(NSItemProvider*)provider {
     // Fetching the file can take a while (iCloud), so it counts as a stage.
     _activeStages++;
     [self setBusy:YES message:@"Importing video"];
@@ -967,15 +585,11 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
         // The file exists only during this call.
         NSString* message = error.localizedDescription ?: @"the video is not available";
         E2eCaptureRecord* capture = nil;
-        if (url != nil) capture = [E2eViewController importVideoFile:url.path store:store error:&message];
+        if (url != nil) capture = [E2eSession importVideoFile:url.path store:store error:&message];
         dispatch_async(dispatch_get_main_queue(), ^{
             [self finishVideoImport:capture error:message];
         });
     }];
-}
-
-- (void)documentPicker:(UIDocumentPickerViewController*)controller didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
-    if (urls.firstObject != nil) [self importVideoAtPath:urls.firstObject.path];
 }
 
 - (void)importVideoAtPath:(NSString*)path {
@@ -984,7 +598,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     E2eCaptureStore* store = _captureStore;
     dispatch_async(_stageQueue, ^{
         NSString* message = nil;
-        E2eCaptureRecord* capture = [E2eViewController importVideoFile:path store:store error:&message];
+        E2eCaptureRecord* capture = [E2eSession importVideoFile:path store:store error:&message];
         dispatch_async(dispatch_get_main_queue(), ^{
             [self finishVideoImport:capture error:message];
         });
@@ -1041,25 +655,8 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     [self beginRunFromCapture:capture source:@"imported_video" result:nil];
 }
 
-- (void)chooseSavedCapture {
-    if ([self refuseWhileRunning]) return;
-    NSArray<E2eCaptureRecord*>* captures = [_captureStore listComplete];
-    if (captures.count == 0) {
-        [self alert:@"No captures" message:@"No completed captures"];
-        return;
-    }
-    UIAlertController* sheet = [UIAlertController alertControllerWithTitle:@"Select immutable capture"
-                                                                   message:nil
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-    for (E2eCaptureRecord* capture in captures) {
-        [sheet addAction:[UIAlertAction actionWithTitle:capture.captureId style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction*) {
-            [self beginRunFromCapture:capture source:@"saved_capture" result:nil];
-        }]];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = _savedCaptureButton;
-    [self presentViewController:sheet animated:YES completion:nil];
+- (NSArray<E2eCaptureRecord*>*)savedCaptures {
+    return [_captureStore listComplete];
 }
 
 - (void)beginRunFromCapture:(E2eCaptureRecord*)capture source:(NSString*)source result:(nullable E2eCaptureResult*)result {
@@ -1135,6 +732,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
 - (void)extractFrames {
     if (![self.stage isEqualToString:@"extract"]) return;
     [E2eTelemetry setStage:@"extract"];
+    _display.progress = 0;
     [self setBusy:YES message:@"Preprocessing: Extracting sharp frames"];
     E2eWorkspace* workspace = _workspace;
     NSInteger target;
@@ -1170,8 +768,8 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
                                     stringByAppendingPathComponent:[NSString stringWithFormat:@"frame_%04ld.jpg",
                                                                                               (long)done - 1]];
                             dispatch_async(dispatch_get_main_queue(), ^{
-                                self->_progress.progress = (float)done / total;
-                                self->_status.text = [NSString stringWithFormat:@"Preprocessing: Extracting sharp frames %ld/%ld",
+                                self->_display.progress = (float)done / total;
+                                self->_display.status = [NSString stringWithFormat:@"Preprocessing: Extracting sharp frames %ld/%ld",
                                                                                 (long)done, (long)total];
                                 UIImage* frame = [UIImage imageWithContentsOfFile:picked];
                                 if (frame != nil) [self showSurfaceImage:frame];
@@ -1326,7 +924,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
     }
     // Let the new surface image and status reach the screen first.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        UIView* root = self.view.window ?: self.view;
+        UIView* root = self->_surface.window ?: self->_surface;
         UIGraphicsImageRendererFormat* format = [UIGraphicsImageRendererFormat preferredFormat];
         format.opaque = YES;
         UIImage* shot = [[[UIGraphicsImageRenderer alloc] initWithBounds:root.bounds format:format]
@@ -1373,7 +971,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
 }
 
 static void SfmLog(const char* line, void* user) {
-    E2eViewController* controller = (__bridge E2eViewController*)user;
+    E2eSession* controller = (__bridge E2eSession*)user;
     [controller onSfmLogLine:[NSString stringWithUTF8String:line] ?: @""];
 }
 
@@ -1405,13 +1003,13 @@ static void SfmLog(const char* line, void* user) {
 // pool every frame's autoreleased RGBA copy would live until SfM returns.
 static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
     @autoreleasepool {
-        E2eViewController* controller = (__bridge E2eViewController*)user;
+        E2eSession* controller = (__bridge E2eSession*)user;
         UIImage* image = ImageFromRgbaBytes(frame->rgba, static_cast<size_t>(frame->width),
                                             static_cast<size_t>(frame->height));
         NSString* caption = [NSString stringWithUTF8String:frame->caption] ?: @"";
         const int stage = frame->stage;
         dispatch_async(dispatch_get_main_queue(), ^{
-            controller->_status.text = SfmStatus(caption);
+            controller->_display.status = SfmStatus(caption);
             [controller showSurfaceImage:image];
             [controller capturePreviewScreenshotIfDue:stage caption:caption];
         });
@@ -1641,7 +1239,7 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
     _optimizationStartedMs = NowMs();
     _trainingShot = kTrainingShotNone;
     _afterTrainingShot = nil;
-    _progress.progress = 0;
+    _display.progress = 0;
     if (!engine.startTraining(request)) {
         [self recordFailure:@"optimizer already running or request invalid"];
         [self setBusy:NO message:nil];
@@ -1654,18 +1252,18 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
 }
 
 - (void)installEngineCallbacks {
-    __weak E2eViewController* weakSelf = self;
+    __weak E2eSession* weakSelf = self;
     cross3dgs_ios::EngineCallbacks callbacks;
     callbacks.log = [weakSelf](const std::string& line) {
         [weakSelf appendLog:[NSString stringWithUTF8String:line.c_str()] ?: @""];
     };
     callbacks.progress = [weakSelf](int iteration, int total, float loss, double seconds) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            E2eViewController* strongSelf = weakSelf;
+            E2eSession* strongSelf = weakSelf;
             if (strongSelf == nil) return;
-            strongSelf->_progress.progress = total > 0 ? (float)iteration / total : 0;
+            strongSelf->_display.progress = total > 0 ? (float)iteration / total : 0;
             NSString* title = IsInstant(strongSelf->_optimizationConfig) ? @"InstantGS" : @"3DGS";
-            strongSelf->_status.text = [NSString stringWithFormat:@"%@ %d/%d | L1 %.6f | %.1f s",
+            strongSelf->_display.status = [NSString stringWithFormat:@"%@ %d/%d | L1 %.6f | %.1f s",
                                                                   title, iteration, total, loss, seconds];
             [strongSelf placeTrainingLabels];
             [strongSelf captureTrainingScreenshotAt:iteration total:total];
@@ -1679,7 +1277,7 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
         // is gone by the time this one runs.
         const cross3dgs::TrainingPreviewLayout copy = layout;
         dispatch_async(dispatch_get_main_queue(), ^{
-            E2eViewController* strongSelf = weakSelf;
+            E2eSession* strongSelf = weakSelf;
             if (strongSelf != nil) strongSelf->_trainingLayout = copy;
         });
     };
@@ -1794,7 +1392,7 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
                         [self setBusy:NO message:nil];
                         return;
                     }
-                    self->_status.text = @"Viewer: Free-view rendering\nDrag = rotate · pinch = zoom · 2 fingers = pan";
+                    self->_display.status = @"Viewer: Free-view rendering\nDrag = rotate · pinch = zoom · 2 fingers = pan";
                     [self captureStageScreenshot:@"view" surfaceImage:nil completion:^(BOOL ok) {
                         if (!ok) {
                             [self setBusy:NO message:nil];
@@ -1850,30 +1448,13 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
     });
 }
 
-- (BOOL)gestureRecognizer:(UIGestureRecognizer*)gesture
-        shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer*)other {
-    return YES;
-}
-
-- (void)handlePan:(UIPanGestureRecognizer*)pan {
+- (void)dragBy:(CGPoint)delta translating:(BOOL)translating {
     if (!_viewerReady) return;
-    const CGPoint location = [pan locationInView:_surface];
-    const NSInteger touches = pan.numberOfTouches;
-    if (pan.state == UIGestureRecognizerStateBegan || touches != _lastPanTouches) {
-        // A finger landing or lifting re-bases the gesture so the view does
-        // not jump by the centroid shift.
-        _lastPan = location;
-        _lastPanTouches = touches;
-        return;
-    }
-    if (pan.state != UIGestureRecognizerStateChanged) return;
-    const CGFloat dx = location.x - _lastPan.x;
-    const CGFloat dy = location.y - _lastPan.y;
-    _lastPan = location;
+    const CGFloat dx = delta.x, dy = delta.y;
     const CGFloat width = MAX(_surface.bounds.size.width, 1);
     const CGFloat height = MAX(_surface.bounds.size.height, 1);
     [_orbitLock lock];
-    if (touches <= 1) {
+    if (!translating) {
         _orbitYaw += dx / width * kOrbitTurnPerSweep;
         _orbitPitch = std::clamp<float>(_orbitPitch - dy / height * kOrbitTurnPerSweep, _orbitMinPitch,
                                         _orbitMaxPitch);
@@ -1885,11 +1466,11 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
     [self requestOrbitRender];
 }
 
-- (void)handlePinch:(UIPinchGestureRecognizer*)pinch {
+- (void)pinch:(CGFloat)scale began:(BOOL)began {
     if (!_viewerReady) return;
     [_orbitLock lock];
-    if (pinch.state == UIGestureRecognizerStateBegan) _pinchStartZoom = _orbitZoom;
-    if (pinch.scale > 0.01) _orbitZoom = std::clamp<float>(_pinchStartZoom / pinch.scale, 0.2f, 5.0f);
+    if (began) _pinchStartZoom = _orbitZoom;
+    if (scale > 0.01) _orbitZoom = std::clamp<float>(_pinchStartZoom / scale, 0.2f, 5.0f);
     [_orbitLock unlock];
     [self requestOrbitRender];
 }
@@ -2012,32 +1593,11 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
     return runs;
 }
 
-- (void)chooseFinishedRun {
-    if ([self refuseWhileRunning]) return;
-    NSArray<E2eWorkspace*>* runs = [self runsMatching:^BOOL(E2eWorkspace* run, NSDictionary* manifest) {
+- (NSArray<E2eWorkspace*>*)finishedRuns {
+    return [self runsMatching:^BOOL(E2eWorkspace* run, NSDictionary* manifest) {
         return [manifest[@"stage"] isEqualToString:@"complete"] &&
                [NSFileManager.defaultManager fileExistsAtPath:[run.output stringByAppendingPathComponent:@"checkpoint.d3gs"]];
     }];
-    if (runs.count == 0) {
-        [self alert:@"No runs" message:@"No finished runs"];
-        return;
-    }
-    UIAlertController* sheet = [UIAlertController alertControllerWithTitle:@"Open finished run" message:nil
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-    for (E2eWorkspace* run in runs) {
-        NSDictionary* manifest = [run loadManifest];
-        NSDictionary* training = manifest[@"optimization_config"];
-        NSString* method = IsInstant(training) ? @"InstantGS" :
-                [NSString stringWithFormat:@"%@ · %@", [manifest[@"preset"] uppercaseString], E2eSpeedMode(training)];
-        NSString* title = [NSString stringWithFormat:@"%@ · %@ · %@ it", run.root.lastPathComponent, method,
-                                                     training[@"iterations"]];
-        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
-            [self openFinishedRun:run];
-        }]];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = _openFinishedButton;
-    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)openFinishedRun:(E2eWorkspace*)run {
@@ -2055,32 +1615,16 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
     _frameTargetCount = [manifest[@"frame_target_count"] integerValue];
     _optimizationConfig = [manifest[@"optimization_config"] mutableCopy];
     _sfmConfig = E2eSfmConfig(manifest[@"sfm_config"]);
-    _log.text = @"";
+    [_display clearLog];
     [self refresh];
     [self prepareViewerAndRender];
 }
 
-- (void)chooseFrozenReplay {
-    if ([self refuseWhileRunning]) return;
-    NSArray<E2eWorkspace*>* runs = [self runsMatching:^BOOL(E2eWorkspace* run, NSDictionary* manifest) {
+- (NSArray<E2eWorkspace*>*)replayInputs {
+    return [self runsMatching:^BOOL(E2eWorkspace* run, NSDictionary* manifest) {
         return [manifest[@"extracted_frames"] integerValue] >= 8 && E2eDirectoryHasFiles(run.sourceImages) &&
                [manifest[@"screenshots"][@"extract"] length] > 0;
     }];
-    if (runs.count == 0) {
-        [self alert:@"No inputs" message:@"No frozen SfM inputs"];
-        return;
-    }
-    UIAlertController* sheet = [UIAlertController alertControllerWithTitle:@"Select SfM input to replay" message:nil
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-    for (E2eWorkspace* run in runs) {
-        [sheet addAction:[UIAlertAction actionWithTitle:run.root.lastPathComponent style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction*) {
-            [self beginRunFromFrozenReplay:run];
-        }]];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = _frozenReplayButton;
-    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 // Re-runs SfM onward from another run's selected JPEGs and priors (Android
@@ -2180,18 +1724,16 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
     }];
 }
 
-- (void)sharePly {
+- (NSArray<NSURL*>*)shareItems {
     NSString* ply = [_workspace.output stringByAppendingPathComponent:@"splat_gravity_up.ply"];
     if (![NSFileManager.defaultManager fileExistsAtPath:ply]) {
         ply = [_workspace.output stringByAppendingPathComponent:@"splat.ply"];
     }
-    if (![NSFileManager.defaultManager fileExistsAtPath:ply]) return;
+    if (![NSFileManager.defaultManager fileExistsAtPath:ply]) return @[];
     NSArray* items = @[ [NSURL fileURLWithPath:ply] ];
     NSString* bench = [_workspace.output stringByAppendingPathComponent:@"bench.json"];
     if ([NSFileManager.defaultManager fileExistsAtPath:bench]) items = [items arrayByAddingObject:[NSURL fileURLWithPath:bench]];
-    UIActivityViewController* share = [[UIActivityViewController alloc] initWithActivityItems:items applicationActivities:nil];
-    share.popoverPresentationController.sourceView = _shareButton;
-    [self presentViewController:share animated:YES completion:nil];
+    return items;
 }
 
 #pragma mark - Automation

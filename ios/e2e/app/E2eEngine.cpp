@@ -48,7 +48,7 @@ EngineCallbacks g_callbacks;
 std::atomic<bool> g_cancel{false};
 std::atomic<bool> g_running{false};
 // Same default as the Android bridge; the capture-to-view UI raises it to
-// 2048 before every run (see E2eViewController kTileBinCapacity).
+// 2048 before every run (see E2eSession kTileBinCapacity).
 std::atomic<uint32_t> g_tile_bin_capacity{512};
 constexpr uint32_t kTrainingViewSeed = 42;
 std::thread g_thread;

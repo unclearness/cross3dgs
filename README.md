@@ -111,7 +111,7 @@ Vulkan SDK setup:
 
 | Component | Notes |
 |---|---|
-| Mac | Xcode, CMake, and the LunarG Vulkan SDK for macOS (for `MoltenVK.xcframework`). |
+| Mac | Xcode with Swift 6, CMake, and the LunarG Vulkan SDK for macOS (for `MoltenVK.xcframework`). |
 | Signing | An Apple ID signed in to Xcode, and an iPhone with Developer Mode enabled. |
 | vcpkg, pkgconf | Capture-to-view app only: vcpkg and `brew install pkgconf`, to build the SfM library. |
 
