@@ -1,5 +1,5 @@
 // Capture-to-view pipeline screen: ARKit capture -> sharp-frame extraction
-// -> CPU COLMAP SfM with AR priors -> Cross3DGS optimization -> free-view
+// -> COLMAP or FlashSfM Vulkan -> InstantGS or Cross3DGS -> free-view
 // orbit viewer. Port of android/e2e/.../E2eActivity.kt; the run layout,
 // manifest keys, stage gating, presets, automatic stage screenshots, viewer
 // frame sweep and final SHA-256 inventory follow the Android app.
@@ -18,9 +18,11 @@
 //                              capture/extract; no AR priors
 //   -import_video <path>       start a run from a video of another app
 //                              (Documents-relative or absolute); no AR priors
-//   -sfm_mapper incremental|global, -sfm_matching sequential|exhaustive,
-//   -shared_intrinsics YES|NO  SfM settings of the run (default incremental,
-//                              sequential, YES)
+//   -sfm_backend colmap|flashsfm, -sfm_mapper incremental|global,
+//   -sfm_preset fastest|fine   FlashSfM matching only
+//   -sfm_matching sequential|exhaustive|auto,
+//   -shared_intrinsics YES|NO  FlashSfM with auto matching when bundled,
+//                              otherwise incremental COLMAP. Shared by default.
 //   -saved_capture <id>        start a run from a sealed capture
 //   -reuse_sfm <run id>        train again with the same registered images
 //                              and cameras, in a separate run
@@ -32,11 +34,13 @@
 #import "E2eSession.h"
 
 #import <AVFoundation/AVFoundation.h>
+#import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <os/proc.h>
 #include <string>
 #include <sys/utsname.h>
 #include <vector>
@@ -67,12 +71,34 @@ BOOL IsInstant(NSDictionary* config) {
     return [config[@"trainer"] isEqual:@"instantgs"];
 }
 
+// Read dimensions without decoding another full-resolution frame. The
+// trainer already requires a single input size for the registered views.
+CGSize TrainingFrameSize(NSString* directory) {
+    NSFileManager* files = NSFileManager.defaultManager;
+    for (NSString* name in [files enumeratorAtPath:directory]) {
+        NSURL* url = [NSURL fileURLWithPath:[directory stringByAppendingPathComponent:name]];
+        CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+        if (!source) continue;
+        NSDictionary* properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, nullptr));
+        CFRelease(source);
+        const auto width = [properties[(__bridge NSString*)kCGImagePropertyPixelWidth] unsignedIntValue];
+        const auto height = [properties[(__bridge NSString*)kCGImagePropertyPixelHeight] unsignedIntValue];
+        if (width && height) return CGSizeMake(width, height);
+    }
+    return CGSizeZero;
+}
+
 NSMutableDictionary* InstantConfig() {
+    // The default 2.4M/16M buffers alone exceed the standard 6 GB iPhone
+    // process budget. Choose the smaller allocation before a new run and
+    // persist it with the trainer options. Replays retain their saved limits.
+    const auto available = os_proc_available_memory();
+    const BOOL compact = available > 0 && available < (uint64_t{4} << 30);
     return [@{
         @"trainer" : @"instantgs",
         @"iterations" : @999,
-        @"gaussian_capacity" : @2400000,
-        @"pair_capacity" : @16777216,
+        @"gaussian_capacity" : compact ? @2000000 : @2400000,
+        @"pair_capacity" : compact ? @8388608 : @16777216,
         @"sh_degree" : @3,
         @"density_strategy" : @"instantgs",
         @"strict_raster" : @YES,
@@ -285,11 +311,14 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
         }
         _optimizationConfig[@"speed_mode"] = launchSpeedMode;
     }
-    NSMutableDictionary* sfmConfig = [E2eSfmConfig(_manifest[@"sfm_config"]) mutableCopy];
+    NSMutableDictionary* sfmConfig = [E2eLaunchSfm(_manifest, self.flashAvailable) mutableCopy];
     BOOL launchSfmConfig = NO;
-    for (NSString* key in @[ @"mapper", @"matching" ]) {
+    for (NSString* key in @[ @"backend", @"preset", @"mapper", @"matching" ]) {
         NSString* value = [[args stringForKey:[@"sfm_" stringByAppendingString:key]] lowercaseString];
         if (value == nil) continue;
+        if ([key isEqualToString:@"backend"] && ![value isEqualToString:sfmConfig[key]]) {
+            sfmConfig[@"matching"] = [value isEqualToString:@"flashsfm"] ? @"auto" : @"sequential";
+        }
         sfmConfig[key] = value;
         launchSfmConfig = YES;
         if (![E2eSfmConfig(sfmConfig)[key] isEqualToString:value]) {
@@ -497,6 +526,7 @@ enum TrainingShot : NSInteger { kTrainingShotNone, kTrainingShotPending, kTraini
 }
 
 - (BOOL)instantAvailable { return kInstantAvailable; }
+- (BOOL)flashAvailable { return cross3dgs_sfm_has_backend(CROSS3DGS_SFM_BACKEND_FLASHSFM) != 0; }
 
 - (NSDictionary*)defaultsForPreset:(NSString*)preset {
     return [preset isEqual:@"instantgs"] ? InstantConfig() : [self configForPreset:preset];
@@ -1023,8 +1053,14 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
     @synchronized(self) {
         sfmConfig = E2eSfmConfig(_manifest[@"sfm_config"]);
     }
-    const BOOL globalMapper = [sfmConfig[@"mapper"] isEqualToString:@"global"];
-    [self setBusy:YES message:[NSString stringWithFormat:@"SfM: Running %@ reconstruction", sfmConfig[@"mapper"]]];
+    const BOOL flash = [sfmConfig[@"backend"] isEqualToString:@"flashsfm"];
+    const int backend = flash ? CROSS3DGS_SFM_BACKEND_FLASHSFM : CROSS3DGS_SFM_BACKEND_COLMAP;
+    const BOOL fine = [sfmConfig[@"preset"] isEqualToString:@"fine"];
+    const int flashPreset = fine ? CROSS3DGS_SFM_PRESET_FINE : CROSS3DGS_SFM_PRESET_FASTEST;
+    NSString* engine = flash ? (fine ? @"FlashSfM Fine" : @"FlashSfM Fastest")
+                             : [@"COLMAP " stringByAppendingString:sfmConfig[@"mapper"]];
+    const BOOL globalMapper = !flash && [sfmConfig[@"mapper"] isEqualToString:@"global"];
+    [self setBusy:YES message:[NSString stringWithFormat:@"SfM: Running %@", engine]];
     _previewShotsRequested = [NSMutableSet set];
     E2eWorkspace* workspace = _workspace;
     // Preview size: the surface in pixels, longest side capped like the viewer.
@@ -1048,6 +1084,7 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
         BOOL succeeded = NO;
         @try {
             if (!E2eDirectoryHasFiles(workspace.sourceImages)) [NSException raise:@"sfm" format:@"no extracted source images"];
+            if (!cross3dgs_sfm_has_backend(backend)) [NSException raise:@"sfm" format:@"%@ is missing from this build", engine];
             [workspace requireEmpty:workspace.sfmWorkspace label:@"SfM"];
             [NSFileManager.defaultManager createDirectoryAtPath:workspace.sfmSparse withIntermediateDirectories:YES
                                                      attributes:nil error:nil];
@@ -1055,27 +1092,28 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
                                        ? workspace.framePriorsFile : nil;
             // The global mapper needs a well connected view graph, so it does
             // not offer the choice of matching.
-            const int matching = globalMapper ? CROSS3DGS_SFM_MATCHING_AUTO
+            const int matching = (globalMapper || [sfmConfig[@"matching"] isEqualToString:@"auto"])
+                                         ? CROSS3DGS_SFM_MATCHING_AUTO
                                  : [sfmConfig[@"matching"] isEqualToString:@"exhaustive"]
                                          ? CROSS3DGS_SFM_MATCHING_EXHAUSTIVE
                                          : CROSS3DGS_SFM_MATCHING_SEQUENTIAL;
             const BOOL shared = [sfmConfig[@"shared_intrinsics"] boolValue];
-            [self appendLog:[NSString stringWithFormat:@"Running %@ COLMAP, %@ matching, %@ intrinsics",
-                                                       sfmConfig[@"mapper"],
+            [self appendLog:[NSString stringWithFormat:@"Running %@, %@ matching, %@ intrinsics",
+                                                       engine,
                                                        globalMapper ? @"auto" : sfmConfig[@"matching"],
                                                        shared ? @"shared" : @"per-image"]];
             if (preview) {
                 cross3dgs_sfm_set_preview(SfmPreview, (__bridge void*)self, previewWidth, previewHeight);
             }
-            const int exit = cross3dgs_sfm_run(workspace.sourceImages.fileSystemRepresentation,
-                                               workspace.sfmWorkspace.fileSystemRepresentation,
-                                               priors ? priors.fileSystemRepresentation : nullptr,
-                                               nullptr, globalMapper ? 1 : 0, matching, shared ? 1 : 0, SfmLog,
-                                               (__bridge void*)self);
+            const int exit = cross3dgs_sfm_run_with_preset(
+                    backend, flashPreset, workspace.sourceImages.fileSystemRepresentation,
+                    workspace.sfmWorkspace.fileSystemRepresentation,
+                    priors ? priors.fileSystemRepresentation : nullptr,
+                    nullptr, globalMapper ? 1 : 0, matching, shared ? 1 : 0, SfmLog, (__bridge void*)self);
             // No preview frame arrives after the run returns.
             cross3dgs_sfm_set_preview(nullptr, nullptr, 0, 0);
             if (exit == CROSS3DGS_SFM_CANCELED) [NSException raise:@"sfm" format:@"SfM canceled"];
-            if (exit != CROSS3DGS_SFM_OK) [NSException raise:@"sfm" format:@"COLMAP failed with exit code %d", exit];
+            if (exit != CROSS3DGS_SFM_OK) [NSException raise:@"sfm" format:@"%@ failed with exit code %d", engine, exit];
             NSString* selected = [self selectLargestSparseModel:workspace.sfmSparse];
             const NSInteger registered = [self prepareTrainingScene:selected workspace:workspace];
             const auto meanError = cross3dgs_ios::ColmapMeanReprojectionError(
@@ -1115,7 +1153,7 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
             best = [root stringByAppendingPathComponent:name];
         }
     }
-    if (best == nil) [NSException raise:@"sfm" format:@"COLMAP produced no sparse model"];
+    if (best == nil) [NSException raise:@"sfm" format:@"SfM produced no sparse model"];
     return best;
 }
 
@@ -1209,12 +1247,6 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
         [self setBusy:NO message:nil];
         return;
     }
-    [self updateManifest:^(NSMutableDictionary* manifest) {
-        manifest[@"preset"] = self->_preset;
-        manifest[@"optimization_config"] = [self->_optimizationConfig mutableCopy];
-        manifest[@"pipeline_config"] = [self optimizerConfigWithRegistration:manifest[@"pipeline_config"]];
-        manifest[@"last_error"] = NSNull.null;
-    }];
     auto& engine = cross3dgs_ios::Engine::instance();
     if (!engine.setTileBinCapacity(kTileBinCapacity)) {
         [self recordFailure:@"failed to set the tile-Gaussian pair budget"];
@@ -1230,6 +1262,41 @@ static void SfmPreview(const cross3dgs_sfm_preview* frame, void* user) {
     request.output_dir = Std(_workspace.output);
     request.iterations = static_cast<uint32_t>([_optimizationConfig[@"iterations"] integerValue]);
     request.gaussian_capacity = static_cast<uint32_t>([_optimizationConfig[@"gaussian_capacity"] integerValue]);
+    NSMutableDictionary* effective = [_optimizationConfig mutableCopy];
+    if (request.instantgs) {
+        // An old viewer is no longer needed. Include its memory in the
+        // budget only after the GPU resources have actually been released.
+        engine.releaseViewer();
+        const CGSize size = TrainingFrameSize(_workspace.trainingImages);
+        const auto available = os_proc_available_memory();
+        const auto requested = request.gaussian_capacity;
+        request.gaussian_capacity = cross3dgs_ios::InstantCapacityForCapture(
+                static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height),
+                [_manifest[@"registered_images"] unsignedIntValue], requested,
+                request.pair_capacity, available);
+        [self appendLog:[NSString stringWithFormat:
+                @"InstantGS %.0fx%.0f, %llu MiB available, Gaussian capacity %u (requested %u)",
+                size.width, size.height, (unsigned long long)(available >> 20),
+                request.gaussian_capacity, requested]];
+        if (!request.gaussian_capacity) {
+            NSString* error = CGSizeEqualToSize(size, CGSizeZero)
+                    ? @"Could not read the registered images."
+                    : @"Insufficient memory for training. The SfM model is saved. Retry Optimize after freeing memory.";
+            [self updateManifest:^(NSMutableDictionary* manifest) { manifest[@"last_error"] = error; }];
+            [self setBusy:NO message:error];
+            return;
+        }
+        effective[@"gaussian_capacity"] = @(request.gaussian_capacity);
+        effective[@"requested_gaussian_capacity"] = @(requested);
+    }
+    [self updateManifest:^(NSMutableDictionary* manifest) {
+        manifest[@"preset"] = self->_preset;
+        manifest[@"optimization_config"] = effective;
+        NSMutableDictionary* config = [self optimizerConfigWithRegistration:manifest[@"pipeline_config"]];
+        config[@"optimizer_gaussian_capacity"] = [effective[@"gaussian_capacity"] stringValue];
+        manifest[@"pipeline_config"] = config;
+        manifest[@"last_error"] = NSNull.null;
+    }];
     request.sh_degree = static_cast<uint32_t>([_optimizationConfig[@"sh_degree"] integerValue]);
     request.density_strategy = Std(_optimizationConfig[@"density_strategy"]);
     request.speed_mode = Std(E2eSpeedMode(_optimizationConfig));

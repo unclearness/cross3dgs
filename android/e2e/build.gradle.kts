@@ -49,7 +49,7 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    // libcross3dgs_sfm_jni.so from scripts/build_android_sfm.ps1 (CPU COLMAP
+    // libcross3dgs_sfm_jni.so from scripts/build_android_sfm.ps1 (shared
     // SfM, libs/cross3dgs_sfm); built outside Gradle because it needs the
     // vcpkg toolchain.
     sfmJniDir.orNull?.let { directory ->

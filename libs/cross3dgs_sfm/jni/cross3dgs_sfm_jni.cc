@@ -2,7 +2,7 @@
 //
 // Kotlin side: org.unclearness.cross3dgs.SfmNativeBridge. The SfM itself is
 // src/cross3dgs_sfm.cc, the same code the iOS app links; this file only
-// converts arguments and forwards COLMAP log lines (to logcat and Kotlin)
+// converts arguments and forwards SfM log lines (to logcat and Kotlin)
 // and live preview frames (to Kotlin) from the library's threads.
 
 #include <jni.h>
@@ -23,7 +23,7 @@ jclass g_bridge_class = nullptr;
 jmethodID g_on_log = nullptr;
 jmethodID g_on_preview = nullptr;
 
-// Called on COLMAP worker threads.
+// Called on the SfM thread and COLMAP worker threads.
 void ForwardLog(const char* line, void* /*user_data*/) {
   __android_log_write(ANDROID_LOG_INFO, kTag, line);
   if (g_vm == nullptr || g_bridge_class == nullptr || g_on_log == nullptr) {
@@ -118,9 +118,11 @@ extern "C" JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_org_unclearness_cross3dgs_SfmNativeBridge_nativeRun(
+Java_org_unclearness_cross3dgs_SfmNativeBridge_nativeRunWithPreset(
     JNIEnv* env,
     jobject /*thiz*/,
+    jint backend,
+    jint flashsfm_preset,
     jstring j_image_path,
     jstring j_workspace,
     jstring j_priors_path,
@@ -130,11 +132,16 @@ Java_org_unclearness_cross3dgs_SfmNativeBridge_nativeRun(
   const std::string image_path = ToStdString(env, j_image_path);
   const std::string workspace = ToStdString(env, j_workspace);
   const std::string priors_path = ToStdString(env, j_priors_path);
-  return cross3dgs_sfm_run(image_path.c_str(), workspace.c_str(),
-                           priors_path.c_str(), /*camera_model=*/nullptr,
-                           use_global == JNI_TRUE ? 1 : 0, matching,
-                           single_camera == JNI_TRUE ? 1 : 0, ForwardLog,
-                           nullptr);
+  return cross3dgs_sfm_run_with_preset(
+      backend, flashsfm_preset, image_path.c_str(), workspace.c_str(), priors_path.c_str(),
+      /*camera_model=*/nullptr, use_global == JNI_TRUE ? 1 : 0, matching,
+      single_camera == JNI_TRUE ? 1 : 0, ForwardLog, nullptr);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_unclearness_cross3dgs_SfmNativeBridge_nativeHasBackend(
+    JNIEnv* /*env*/, jobject /*thiz*/, jint backend) {
+  return cross3dgs_sfm_has_backend(backend) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jdouble JNICALL

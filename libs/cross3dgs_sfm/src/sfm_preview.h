@@ -27,6 +27,12 @@ namespace colmap {
 class Reconstruction;
 }
 
+#ifdef CROSS3DGS_SFM_HAS_FLASHSFM
+namespace flashsfm {
+struct Callbacks;
+}
+#endif
+
 namespace cross3dgs_sfm {
 
 struct PreviewTarget {
@@ -59,6 +65,10 @@ class LivePreview {
   void SetExpectedPairs(size_t pairs, bool exhaustive);
   // Copies what the turntable needs; call from the mapping thread.
   void OnReconstruction(const colmap::Reconstruction& reconstruction);
+#ifdef CROSS3DGS_SFM_HAS_FLASHSFM
+  // Bind in-memory stage snapshots in place of the COLMAP database.
+  void ObserveFlash(flashsfm::Callbacks& callbacks);
+#endif
 
  private:
   struct Camera {
@@ -88,6 +98,7 @@ class LivePreview {
   };
 
   void Loop();
+  void PublishModel(Model model);
   bool OpenDatabase();
   bool RenderFeatures();
   bool RenderMatching();
@@ -112,6 +123,20 @@ class LivePreview {
   std::mutex model_mutex_;
   std::shared_ptr<const Model> model_;
   std::unordered_set<std::string> registered_;  // mapping thread only
+
+  // Only used when database_path_ is empty (FlashSfM). Accessed from the
+  // reconstruction and preview threads, with all rendering outside the lock.
+  struct FeatureSnapshot {
+    std::string name;
+    std::vector<float> xyso;
+  };
+  struct PairSnapshot {
+    int count;
+    std::vector<uint32_t> lines;
+  };
+  std::mutex flash_mutex_;
+  std::vector<FeatureSnapshot> flash_features_;
+  std::unordered_map<int64_t, PairSnapshot> flash_pairs_;
 
   // Preview thread only.
   sqlite3* database_ = nullptr;

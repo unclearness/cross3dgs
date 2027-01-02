@@ -144,7 +144,7 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Capture-to-view app (iOS counterpart of the Android :e2e module): ARKit
-# capture -> frame extraction -> CPU COLMAP SfM -> Cross3DGS optimization ->
+# capture -> frame extraction -> SfM -> Cross3DGS optimization ->
 # free-view viewer. A separate app with its own bundle id, like the separate
 # Android application; the bench app above gains no camera/SfM code.
 # Needs the merged SfM archive from scripts/build_ios_sfm.sh.

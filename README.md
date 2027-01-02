@@ -33,9 +33,10 @@ The standard trainer selects an **execution schedule** from a
 [InstantGS](docs/instantgs.md#gpu-execution) uses its own rules to select
 GPU kernels. Both trainers record their choices in `bench.json`.
 
-The **Android and iOS apps** run the whole capture-to-view pipeline on
-the device, from AR capture and frame extraction through CPU COLMAP
-structure from motion, 3DGS training and free-view rendering. The code is
+The **Android and iOS capture apps** run the whole pipeline on the device,
+from AR capture and frame extraction through structure from motion with
+[FlashSfM Vulkan](https://github.com/unclearness/flashsfm-vulkan) or COLMAP,
+3DGS training and free-view rendering. The code is
 dual-licensed under the GNU AGPL v3.0 or later and a commercial license
 (see [License](#license)).
 
@@ -263,11 +264,17 @@ uv run python scripts/benchmark_ios.py --device <udid> \
 
 ## Capture-to-view apps
 
-The Android `:e2e` app and the iOS `cross3dgs_e2e_ios` app record a video with
-ARCore or ARKit, extract frames, run COLMAP with the AR poses as priors, train
-on the device, and open a free-view viewer. New runs use 60 frames,
-incremental SfM with sequential matching and shared intrinsics, and
-InstantGS with 999 updates. Select Cross3DGS for Demo or Full and its
+The Android `:e2e` and iOS `cross3dgs_e2e_ios` apps record a video with
+ARCore or ARKit, extract frames, estimate camera poses, train on the device,
+and open a free-view viewer. When FlashSfM Vulkan is bundled, new captures
+use **Fastest** and automatic pairing. Choose **Fine** in the SfM settings
+to match up to 4,096 features per image instead of 2,048. The training
+schedule stays the same. You can also switch to COLMAP. COLMAP-only builds
+start with incremental mapping and sequential matching. Saved runs retain
+their backend and preset.
+
+New runs use 60 frames, shared intrinsics and InstantGS with 999 updates.
+Select Cross3DGS for Demo or Full and its
 `quality`, `normal` and `fast` speed modes. A saved run keeps its trainer.
 See
 [android/E2E_README.md](android/E2E_README.md) and
@@ -366,7 +373,8 @@ uv run python scripts/benchmark_brush_android.py --serial <adb serial> \
 | `libs/cross3dgs/` | 3DGS training and rendering, schedule catalog and selection |
 | `libs/cross3dgs_gpu/` | Vulkan compute runtime (multi-pass programs, runtime GLSL compilation, device capabilities) |
 | `libs/cross3dgs_instant/` | Multi-view InstantGS training, evaluation and model export |
-| `libs/cross3dgs_sfm/` | CPU COLMAP sparse SfM shared by the Android and iOS capture apps |
+| `libs/cross3dgs_sfm/` | Shared SfM interface and live previews for the Android and iOS capture apps |
+| `external/flashsfm-vulkan/` | Optional FlashSfM Vulkan submodule for mobile capture |
 | `tools/train_cli/` | Desktop training CLI with an optional live viewer |
 | `tools/instant_cli/` | InstantGS arguments, standalone compatibility entry point and kernel comparison |
 | `tools/schedule_spec_cli/` | Writes the schedule catalog and policy, and the schedules feasible for a given device |

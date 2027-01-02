@@ -163,7 +163,8 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         manifest = if (workspace.manifestFile.isFile) {
             workspace.load()
         } else {
-            ProjectManifest.create(requestedId).also(workspace::save)
+            val sfm = SfmConfig.forNewCapture(SfmNativeBridge.hasBackend(SfmBackend.FLASHSFM))
+            ProjectManifest.create(requestedId).copy(sfmConfig = sfm).also(workspace::save)
         }
         if (manifest.environment.isEmpty() || manifest.pipelineConfig.isEmpty()) {
             manifest = manifest.copy(
@@ -203,6 +204,15 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             optimizationConfig = optimizationConfig.copy(iterations = it)
         }
         sfmConfig = manifest.sfmConfig
+        intent.getStringExtra("sfm_backend")?.let { name ->
+            sfmConfig = sfmConfig.withBackend(requireNotNull(SfmConfig.backendOf(name)) {
+                "sfm_backend must be colmap or flashsfm: $name"
+            })
+        }
+        intent.getStringExtra("sfm_preset")?.let { name ->
+            require(sfmConfig.flash) { "sfm_preset requires the FlashSfM backend" }
+            sfmConfig = sfmConfig.copy(flashPreset = FlashSfmPreset.parse(name))
+        }
         intent.getStringExtra("sfm_mapper")?.let { name ->
             sfmConfig = sfmConfig.copy(mapper = requireNotNull(SfmConfig.mapperOf(name)) {
                 "sfm_mapper must be incremental or global: $name"
@@ -482,43 +492,70 @@ class E2eActivity : Activity(), NativeBridge.Listener {
     }
 
     private fun showSfmSettingsDialog() {
+        val backends = SfmBackend.entries.filter {
+            it == SfmBackend.COLMAP || it == sfmConfig.backend || SfmNativeBridge.hasBackend(it)
+        }
         val mappers = SfmMapper.entries
-        val matchings = listOf(SfmMatching.SEQUENTIAL, SfmMatching.EXHAUSTIVE)
+        val flashPresets = FlashSfmPreset.entries
+        val matchings = SfmMatching.entries
         fun spinner(labels: List<String>, selected: Int) = Spinner(this).apply {
             adapter = ArrayAdapter(
                 this@E2eActivity, android.R.layout.simple_spinner_dropdown_item, labels)
             setSelection(selected.coerceAtLeast(0))
         }
+        val backendSpinner = spinner(backends.map { it.label }, backends.indexOf(sfmConfig.backend))
+        val presetTitle = TextView(this).apply { text = "FlashSfM preset" }
+        val presetSpinner = spinner(
+            flashPresets.map { it.label }, flashPresets.indexOf(sfmConfig.flashPreset))
+        val mapperTitle = TextView(this).apply { text = "COLMAP mapper" }
         val mapperSpinner = spinner(
             listOf("Incremental", "Global"), mappers.indexOf(sfmConfig.mapper))
         val matchingSpinner = spinner(
-            listOf("Sequential (fast)", "Brute force (all pairs, slow)"),
+            listOf("Sequential", "Brute force (all pairs)", "Auto"),
             matchings.indexOf(sfmConfig.matching))
         val matchingTitle = TextView(this).apply { text = "Matching" }
         val sharedCheck = CheckBox(this).apply {
             text = "Shared camera intrinsics (one camera for all frames)"
             isChecked = sfmConfig.sharedIntrinsics
         }
-        mapperSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+        var selectedBackend = sfmConfig.backend
+        fun syncChoices() {
+            val backend = backends[backendSpinner.selectedItemPosition]
+            val flash = backend == SfmBackend.FLASHSFM
+            if (backend != selectedBackend) {
+                matchingSpinner.setSelection(matchings.indexOf(sfmConfig.withBackend(backend).matching))
+                selectedBackend = backend
+            }
+            val mapperVisibility = if (flash) View.GONE else View.VISIBLE
+            presetTitle.visibility = if (flash) View.VISIBLE else View.GONE
+            presetSpinner.visibility = presetTitle.visibility
+            mapperTitle.visibility = mapperVisibility
+            mapperSpinner.visibility = mapperVisibility
+            val showMatching = flash || mappers[mapperSpinner.selectedItemPosition] == SfmMapper.INCREMENTAL
+            val matchingVisibility = if (showMatching) View.VISIBLE else View.GONE
+            matchingTitle.visibility = matchingVisibility
+            matchingSpinner.visibility = matchingVisibility
+        }
+        val updateChoices = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(
                 parent: AdapterView<*>?, view: View?, position: Int, id: Long,
             ) {
-                // The choice of matching belongs to the incremental mapper.
-                val shown = if (mappers[position] == SfmMapper.INCREMENTAL) {
-                    View.VISIBLE
-                } else {
-                    View.GONE
-                }
-                matchingTitle.visibility = shown
-                matchingSpinner.visibility = shown
+                syncChoices()
             }
 
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
+        mapperSpinner.onItemSelectedListener = updateChoices
+        backendSpinner.onItemSelectedListener = updateChoices
+        syncChoices()
         val form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 0, 48, 0)
-            addView(TextView(this@E2eActivity).apply { text = "Mapper" })
+            addView(TextView(this@E2eActivity).apply { text = "SfM backend" })
+            addView(backendSpinner)
+            addView(presetTitle)
+            addView(presetSpinner)
+            addView(mapperTitle)
             addView(mapperSpinner)
             addView(matchingTitle)
             addView(matchingSpinner)
@@ -526,10 +563,12 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         }
         AlertDialog.Builder(this)
             .setTitle("SfM settings")
-            .setView(form)
+            .setView(ScrollView(this).apply { addView(form) })
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Apply") { _, _ ->
                 sfmConfig = SfmConfig(
+                    backend = backends[backendSpinner.selectedItemPosition],
+                    flashPreset = flashPresets[presetSpinner.selectedItemPosition],
                     mapper = mappers[mapperSpinner.selectedItemPosition],
                     matching = matchings[matchingSpinner.selectedItemPosition],
                     sharedIntrinsics = sharedCheck.isChecked,
@@ -1829,7 +1868,7 @@ class E2eActivity : Activity(), NativeBridge.Listener {
             "SfM requires stage=sfm, got ${manifest.stage}"
         }
         ProjectTelemetry.setStage("sfm")
-        setBusy(true, "SfM: Running ${manifest.sfmConfig.mapper.name.lowercase()} reconstruction")
+        setBusy(true, "SfM: Running ${manifest.sfmConfig.backend.label}")
         startService(Intent(this, RunKeepAliveService::class.java))
         previewShotsRequested.clear()
         previewShots.clear()
@@ -2035,8 +2074,9 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         presetButton.isEnabled = trainerButton.isEnabled && !optimizationConfig.isInstant
         presetButton.text = if (optimizationConfig.isInstant) "Strict" else "Preset: ${preset.name}"
         frameTargetButton.text = "Extract frames: $frameTargetCount"
-        sfmSettingsButton.text = "SfM ${sfmConfig.mapper.name}" +
-            (if (sfmConfig.mapper == SfmMapper.INCREMENTAL) {
+        sfmSettingsButton.text = (if (sfmConfig.flash) "FlashSfM ${sfmConfig.flashPreset.label}" else
+            "COLMAP ${sfmConfig.mapper.name}") +
+            (if (sfmConfig.flash || sfmConfig.mapper == SfmMapper.INCREMENTAL) {
                 " ${matchingLabel(sfmConfig.matching)}"
             } else "") +
             (if (sfmConfig.sharedIntrinsics) "" else " per-image K")
@@ -2543,7 +2583,8 @@ class E2eActivity : Activity(), NativeBridge.Listener {
         private const val TILE_BIN_CAPACITY = 2048
         private const val REQUEST_CAPTURE = 41
         private const val REQUEST_VIDEO = 42
-        private val SFM_EXTRAS = listOf("sfm_mapper", "sfm_matching", "shared_intrinsics")
+        private val SFM_EXTRAS =
+            listOf("sfm_backend", "sfm_preset", "sfm_mapper", "sfm_matching", "shared_intrinsics")
         private const val DEFAULT_FRAME_TARGET_COUNT = 60
         private const val MIN_FRAME_TARGET_COUNT = 8
         private const val MAX_FRAME_TARGET_COUNT = 240

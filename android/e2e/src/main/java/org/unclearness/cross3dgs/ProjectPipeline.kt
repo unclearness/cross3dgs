@@ -24,11 +24,14 @@ class ProjectPipeline(
             "no extracted source images"
         }
         check(SfmNativeBridge.isAvailable()) {
-            "Android COLMAP library unavailable: ${SfmNativeBridge.loadError()}"
+            "Android SfM library unavailable: ${SfmNativeBridge.loadError()}"
+        }
+        check(SfmNativeBridge.hasBackend(manifest.sfmConfig.backend)) {
+            "${manifest.sfmConfig.backend.label} is missing from this build. Rebuild the SfM library."
         }
         workspace.requireEmpty(workspace.sfmWorkspace, "SfM")
         workspace.sfmSparse.mkdirs()
-        onStatus("Running ${manifest.sfmConfig.summary()} COLMAP" +
+        onStatus("Running ${manifest.sfmConfig.summary()}" +
             if (manifest.positionPriorCount > 0) " with ARCore priors" else "")
         val priors = workspace.framePriorsFile.takeIf(File::isFile)?.absolutePath
         val exit = SfmNativeBridge.run(
@@ -38,7 +41,7 @@ class ProjectPipeline(
             manifest.sfmConfig,
         )
         check(!canceled) { "SfM canceled" }
-        check(exit == 0) { "COLMAP failed with exit code $exit" }
+        check(exit == 0) { "${manifest.sfmConfig.backend.label} failed with exit code $exit" }
         val selected = selectLargestSparseModel(workspace.sfmSparse)
         val registered = prepareTrainingScene(selected)
         val meanError = ColmapBinary.meanPointReprojectionError(
@@ -56,7 +59,7 @@ class ProjectPipeline(
         val models = root.listFiles { file -> file.isDirectory }
             ?.filter { File(it, "images.bin").isFile }
             .orEmpty()
-        check(models.isNotEmpty()) { "COLMAP produced no sparse model" }
+        check(models.isNotEmpty()) { "SfM produced no sparse model" }
         return models.maxBy { File(it, "images.bin").length() }
     }
 

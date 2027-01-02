@@ -1,5 +1,6 @@
 // Build the same Foundation-only workspace code as the iPhone capture app.
 #import "E2eProject.h"
+#include "E2ePipeline.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -36,12 +37,61 @@ void CheckLaunchDefaults() {
     Require([E2eLaunchTrainer(nil, nil, YES, YES) isEqual:@"cross3dgs"], @"Explicit preset or speed mode");
     Require([E2eLaunchTrainer(saved, @"cross3dgs", NO, YES) isEqual:@"cross3dgs"], @"Explicit trainer");
     Require([E2eLaunchTrainer(legacy, @"InstantGS", YES, YES) isEqual:@"instantgs"], @"Trainer before preset");
-    NSDictionary* sfm = E2eSfmConfig(nil);
-    Require([sfm[@"mapper"] isEqual:@"incremental"] && [sfm[@"matching"] isEqual:@"sequential"],
-            @"New SfM settings");
+    NSDictionary* sfm = E2eLaunchSfm(nil, NO);
+    Require([sfm[@"backend"] isEqual:@"colmap"] && [sfm[@"mapper"] isEqual:@"incremental"] &&
+            [sfm[@"matching"] isEqual:@"sequential"],
+            @"COLMAP-only build");
+    Require([E2eLaunchSfm(legacy, YES) isEqual:sfm], @"Legacy capture changed backend");
+    Require([E2eLaunchSfm(@{@"sfm_config" : sfm}, YES) isEqual:sfm], @"Saved COLMAP changed");
     NSDictionary* alt = E2eSfmConfig(@{@"mapper" : @"global", @"matching" : @"exhaustive"});
     Require([alt[@"mapper"] isEqual:@"global"] && [alt[@"matching"] isEqual:@"exhaustive"],
             @"Saved SfM settings changed");
+    NSDictionary* flash = E2eLaunchSfm(nil, YES);
+    Require([flash[@"backend"] isEqual:@"flashsfm"] && [flash[@"matching"] isEqual:@"auto"] &&
+            [flash[@"preset"] isEqual:@"fastest"],
+            @"FlashSfM default matching");
+    Require([E2eSfmConfig(@{@"backend" : @"flashsfm"}) isEqual:flash],
+            @"Earlier FlashSfM runs should use Fastest");
+    Require(!sfm[@"preset"], @"COLMAP must not acquire a FlashSfM preset");
+    Require([E2eLaunchSfm(@{@"sfm_config" : flash}, NO) isEqual:flash], @"Saved backend changed");
+    NSDictionary* training = @{@"trainer" : @"instantgs", @"iterations" : @999,
+        @"gaussian_capacity" : @2400000, @"density_strategy" : @"instantgs", @"sh_degree" : @3};
+    NSDictionary* config = E2ePipelineConfig(24, training, @"demo", 2048, YES, flash);
+    Require([config[@"sfm_backend"] isEqual:@"flashsfm"] &&
+            [config[@"sfm_preset"] isEqual:@"fastest"] &&
+            [config[@"sfm_match_features"] isEqual:@"2048"] &&
+            [config[@"sfm_mapper"] isEqual:@"global"] &&
+            [config[@"sfm_sequential_overlap"] isEqual:@"unused"] &&
+            [config[@"sfm_pairing"] isEqual:@"exhaustive_le_1000_pairs_else_vote_and_grow"],
+            @"Unexpected FlashSfM pipeline metadata");
+    NSDictionary* fine = E2eSfmConfig(@{@"backend" : @"flashsfm", @"preset" : @"fine",
+                                        @"matching" : @"sequential", @"shared_intrinsics" : @NO});
+    NSDictionary* savedFine = E2eLaunchSfm(@{@"sfm_config" : fine}, YES);
+    NSDictionary* fineConfig = E2ePipelineConfig(60, training, @"demo", 2048, YES, savedFine);
+    Require([fineConfig[@"sfm_preset"] isEqual:@"fine"] &&
+            [fineConfig[@"sfm_match_features"] isEqual:@"4096"] &&
+            [fineConfig[@"sfm_pairing"] isEqual:@"sequential"] &&
+            ![savedFine[@"shared_intrinsics"] boolValue] &&
+            [fineConfig[@"optimizer_iterations"] isEqual:@"999"],
+            @"Fine must survive replay without changing the trainer or pairing");
+    Require(!E2ePipelineConfig(60, training, @"demo", 2048, YES, sfm)[@"sfm_preset"],
+            @"Unexpected preset in COLMAP metadata");
+}
+
+void CheckMemoryBudget() {
+    using cross3dgs_ios::InstantCapacityForCapture;
+    constexpr uint64_t available = 3033282120ull;
+    const auto capacity = InstantCapacityForCapture(1920, 1440, 60, 2000000, 8388608, available);
+    Require(capacity >= 1000000 && capacity < 1600000 && capacity % 256 == 0,
+            @"1920x1440 capture must fit the iPhone 12 Pro budget");
+    Require(InstantCapacityForCapture(1297, 840, 24, 2000000, 8388608, available) >= 1920000,
+            @"Small scenes should keep capacity");
+    Require(InstantCapacityForCapture(1920, 1440, 60, 2400000, 16777216, 6ull << 30) == 2400000,
+            @"Unnecessary reduction on a larger device");
+    Require(InstantCapacityForCapture(1920, 1440, 60, 100000, 8388608, available) == 100000,
+            @"Overrode a smaller user capacity");
+    Require(!InstantCapacityForCapture(1920, 1440, 60, 2000000, 8388608, 1ull << 30),
+            @"Insufficient memory must stop before allocating");
 }
 
 void CheckReplay(NSString* root) {
@@ -116,6 +166,7 @@ int main() {
                                                     attributes:nil error:nil]) return 1;
         @try {
             CheckLaunchDefaults();
+            CheckMemoryBudget();
             CheckReplay(root);
         } @catch (NSException* exception) {
             std::fprintf(stderr, "%s\n", exception.description.UTF8String);

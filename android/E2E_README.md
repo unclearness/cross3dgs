@@ -6,9 +6,9 @@ The `:e2e` module runs the whole pipeline on the phone:
 Capture -> Extract frames -> SfM (SIFT, matching, mapping) -> 3DGS optimization -> Free-view viewer
 ```
 
-It records a video with ARCore, extracts sharp frames, runs CPU COLMAP
-([`libs/cross3dgs_sfm`](../libs/cross3dgs_sfm/README.md)) with the ARCore
-camera positions, gravity, and intrinsics as priors, trains with InstantGS
+It records a video with ARCore, extracts sharp frames, runs COLMAP or
+FlashSfM Vulkan through [`libs/cross3dgs_sfm`](../libs/cross3dgs_sfm/README.md),
+trains with InstantGS
 or Cross3DGS, and opens an orbit viewer. It is a separate app from the
 training app `:app` ([README.md](README.md)).
 
@@ -19,11 +19,14 @@ The script builds the SfM library (`scripts/build_android_sfm.ps1`, which
 needs `external/colmap`, a bootstrapped vcpkg, and NDK 28.2) and then the APK:
 
 ```powershell
-git submodule update --init external/colmap
-.\scripts\build_android_e2e.ps1 -VcpkgRoot <vcpkg root>
+git submodule update --init external/colmap external/flashsfm-vulkan
+.\scripts\build_android_e2e.ps1 -VcpkgRoot <vcpkg root> -FlashSfm ON
 adb install -r android\e2e\build\outputs\apk\release\e2e-release.apk
 ```
 
+`-FlashSfm ON` requires both backends, `OFF` builds COLMAP alone and
+`AUTO` (default) includes FlashSfM when the submodule is initialized.
+The build uses the host `glslc` from the Vulkan SDK or NDK.
 The script rebuilds SfM incrementally and checks that the APK contains
 that library. Gradle verifies its SHA-256 and source inputs against the
 adjacent `.sha256` file even with `-SkipSfmBuild` or a custom
@@ -54,10 +57,17 @@ from the video's metadata when it has one (iPhone videos usually do, Android
 videos usually do not); otherwise SfM estimates it. The imported video is
 kept with the captures.
 
-**SfM settings** selects the mapper (incremental, the default, or global),
-for the incremental mapper the matching (sequential, the default and fast, or
-brute force), and whether all frames share one set of intrinsics (on by
-default; turn it off only if focus or zoom changed during the video).
+New runs use **FlashSfM Vulkan** when bundled. In **SfM settings**, choose
+**COLMAP** to switch back. COLMAP-only builds keep the COLMAP default.
+COLMAP offers incremental and global mapping. FlashSfM uses a global
+pose graph and defaults to automatic matching. Both support shared
+intrinsics or one camera per frame. FlashSfM uses available AR intrinsics
+for initialization and aligns the final map to AR positions.
+
+With FlashSfM selected, open **SfM settings → FlashSfM preset** and choose
+**Fastest** (default) or **Fine**, then tap **Apply**. Fastest matches up to
+2,048 features per image. Fine matches up to 4,096 and takes longer.
+The choice is saved per run, independently of the training preset.
 
 **Run saved capture** processes an earlier capture again in a new run, and
 **Replay frozen SfM input** reruns SfM onward from an earlier run's extracted
@@ -80,7 +90,7 @@ files/capture_to_view/
   runs/run_<time>_<id>/
     input/capture/                    copy of the capture
     extract/                          images/, frame_priors.txt
-    sfm/                              database.db, sparse/
+    sfm/                              sparse/ and, with COLMAP, database.db
     training/                         images/, sparse/0/
     output/                           bench.json, splat.ply, splat_gravity_up.ply, render/, target/
     screenshots/                      one screenshot per stage
@@ -111,8 +121,9 @@ adb shell am start -n org.unclearness.cross3dgs.e2e/org.unclearness.cross3dgs.E2
 
 opens a finished run in the viewer from a chosen registered camera.
 `--ez sfm_preview false` turns off the SfM live preview for new runs.
-`--es sfm_mapper incremental|global`,
-`--es sfm_matching sequential|exhaustive` and
+`--es sfm_backend colmap|flashsfm`, `--es sfm_preset fastest|fine` (FlashSfM),
+`--es sfm_mapper incremental|global` (COLMAP),
+`--es sfm_matching auto|sequential|exhaustive` and
 `--ez shared_intrinsics true|false` set the SfM choices of the run, and
 `--es import_video <path>` starts a run from a video file on the phone
 that the app can read.
@@ -120,7 +131,7 @@ that the app can read.
 For an end-to-end replay, use **Run saved capture** or pass
 `--es capture_bundle <absolute-path-to-sealed-capture>` with a new
 `--es run_id`. The app extracts frames from the recording and runs SfM.
-With 60 frames the native log reports 297 sequential pairs. Use
+With 60 frames and sequential COLMAP the native log reports 297 pairs. Use
 `--es sfm_matching exhaustive` to compare all 1,770 pairs.
 
 [InstantGS](../docs/instantgs.md) is the default for a new run. It uses the

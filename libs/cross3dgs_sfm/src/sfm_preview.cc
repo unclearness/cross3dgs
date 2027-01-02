@@ -21,6 +21,10 @@
 #include "colmap/sensor/bitmap.h"
 #include "colmap/util/logging.h"
 
+#ifdef CROSS3DGS_SFM_HAS_FLASHSFM
+#include <flashsfm/flashsfm.h>
+#endif
+
 namespace cross3dgs_sfm {
 namespace {
 
@@ -32,6 +36,7 @@ constexpr float kPi = 3.14159265358979f;
 // memory. Exhaustive matching revisits the same images, so a small cache
 // avoids most JPEG decodes.
 constexpr int kMaxMatchLines = 100;
+constexpr int64_t kMaxImageId = 2147483647;
 constexpr size_t kMaxThumbnails = 32;
 
 struct Rgb {
@@ -183,9 +188,6 @@ void LivePreview::OnReconstruction(const colmap::Reconstruction& reconstruction)
     model.points.push_back(point.xyz.cast<float>());
     model.colors.push_back({point.color[0], point.color[1], point.color[2]});
   }
-  Eigen::Vector3d down_sum = Eigen::Vector3d::Zero();
-  int down_count = 0;
-  std::unordered_set<std::string> registered;
   for (const colmap::image_t image_id : reconstruction.RegImageIds()) {
     const colmap::Image& image = reconstruction.Image(image_id);
     const colmap::Rigid3d cam_from_world = image.CamFromWorld();
@@ -196,11 +198,70 @@ void LivePreview::OnReconstruction(const colmap::Reconstruction& reconstruction)
     camera.camera_to_world = world_from_cam.cast<float>();
     camera.name = image.Name();
     model.cameras.push_back(std::move(camera));
-    registered.insert(image.Name());
-    if (!registered_.count(image.Name())) model.newest.insert(image.Name());
-    const auto gravity = gravity_by_image_.find(image.Name());
+  }
+  PublishModel(std::move(model));
+}
+
+#ifdef CROSS3DGS_SFM_HAS_FLASHSFM
+void LivePreview::ObserveFlash(flashsfm::Callbacks& callbacks) {
+  SetGlobalMapper();
+  callbacks.features = [this](const auto& name, const auto& keys) {
+    FeatureSnapshot image{name, {}};
+    image.xyso.reserve(keys.size() * 4);
+    for (const auto& k : keys)
+      image.xyso.insert(image.xyso.end(), {k.x, k.y, k.scale, k.orientation});
+    std::lock_guard<std::mutex> lock(flash_mutex_);
+    flash_features_.push_back(std::move(image));
+  };
+  callbacks.verified = [this](size_t total, int i, int j, const auto& inliers) {
+    expected_pairs_ = total;
+    PairSnapshot pair{static_cast<int>(inliers.size()), {}};
+    const size_t n = std::min<size_t>(kMaxMatchLines, inliers.size());
+    pair.lines.reserve(n * 2);
+    for (size_t k = 0; k < n; ++k) {
+      pair.lines.push_back(inliers[k].a);
+      pair.lines.push_back(inliers[k].b);
+    }
+    {
+      std::lock_guard<std::mutex> lock(flash_mutex_);
+      flash_pairs_[i * kMaxImageId + j] = std::move(pair);
+    }
+    if (stage_ == CROSS3DGS_SFM_STAGE_FEATURES) SetStage(CROSS3DGS_SFM_STAGE_MATCHING);
+  };
+  callbacks.model = [this](const auto& views, const auto& points, bool final) {
+    Model model;
+    model.points.reserve(points.size());
+    model.colors.reserve(points.size());
+    for (const auto& p : points) {
+      model.points.emplace_back(p.xyz[0], p.xyz[1], p.xyz[2]);
+      model.colors.push_back(p.color);
+    }
+    for (const auto& view : views) {
+      Camera camera;
+      camera.name = view.name;
+      for (int i = 0; i < 3; ++i) {
+        camera.center[i] = static_cast<float>(view.center[i]);
+        for (int j = 0; j < 3; ++j)
+          camera.camera_to_world(j, i) = static_cast<float>(view.rotation[i * 3 + j]);
+      }
+      model.cameras.push_back(std::move(camera));
+    }
+    PublishModel(std::move(model));
+    SetStage(final ? CROSS3DGS_SFM_STAGE_DONE : CROSS3DGS_SFM_STAGE_MAPPING);
+  };
+}
+#endif
+
+void LivePreview::PublishModel(Model model) {
+  Eigen::Vector3d down_sum = Eigen::Vector3d::Zero();
+  int down_count = 0;
+  std::unordered_set<std::string> registered;
+  for (const auto& camera : model.cameras) {
+    registered.insert(camera.name);
+    if (!registered_.count(camera.name)) model.newest.insert(camera.name);
+    const auto gravity = gravity_by_image_.find(camera.name);
     if (gravity != gravity_by_image_.end()) {
-      down_sum += world_from_cam * gravity->second.normalized();
+      down_sum += camera.camera_to_world.cast<double>() * gravity->second.normalized();
       ++down_count;
     }
   }
@@ -382,12 +443,21 @@ std::shared_ptr<const LivePreview::Thumbnail> LivePreview::LoadThumbnail(
 }
 
 bool LivePreview::RenderFeatures() {
-  if (!OpenDatabase()) return false;
   int64_t image_id = -1;
   std::string name;
   int rows = 0, cols = 0;
   std::vector<float> keypoints;
-  if (!Query(database_,
+  int64_t done = 0;
+  if (database_path_.empty()) {
+    std::lock_guard<std::mutex> lock(flash_mutex_);
+    done = static_cast<int64_t>(flash_features_.size());
+    image_id = done - 1;
+    if (!done || image_id == last_keypoint_image_) return false;
+    name = flash_features_.back().name;
+    keypoints = flash_features_.back().xyso;
+    cols = 4;
+    rows = static_cast<int>(keypoints.size() / cols);
+  } else if (!OpenDatabase() || !Query(database_,
              "SELECT keypoints.image_id, images.name, keypoints.rows, "
              "keypoints.cols, keypoints.data FROM keypoints JOIN images ON "
              "images.image_id = keypoints.image_id "
@@ -407,8 +477,7 @@ bool LivePreview::RenderFeatures() {
       image_id < 0 || image_id == last_keypoint_image_) {
     return false;
   }
-  int64_t done = 0;
-  Query(database_, "SELECT COUNT(*) FROM keypoints",
+  if (database_) Query(database_, "SELECT COUNT(*) FROM keypoints",
         [&](sqlite3_stmt* s) { done = sqlite3_column_int64(s, 0); });
 
   colmap::Bitmap bitmap;
@@ -458,21 +527,33 @@ bool LivePreview::RenderFeatures() {
 }
 
 bool LivePreview::RenderMatching() {
-  if (!OpenDatabase()) return false;
   int64_t pair_count = -1;
-  if (!Query(database_, "SELECT COUNT(*) FROM two_view_geometries",
-             [&](sqlite3_stmt* s) { pair_count = sqlite3_column_int64(s, 0); }) ||
-      (pair_count == last_pair_count_ && pending_pairs_.empty())) {
-    return false;
-  }
   // Images in capture (name) order define the matrix axes.
   std::unordered_map<int64_t, int> index_of;
   std::unordered_map<int64_t, std::string> name_of;
-  Query(database_, "SELECT image_id, name FROM images ORDER BY name", [&](sqlite3_stmt* s) {
-    const int64_t id = sqlite3_column_int64(s, 0);
-    index_of.emplace(id, static_cast<int>(index_of.size()));
-    name_of.emplace(id, reinterpret_cast<const char*>(sqlite3_column_text(s, 1)));
-  });
+  std::vector<MatchedPair> pairs;
+  if (database_path_.empty()) {
+    std::lock_guard<std::mutex> lock(flash_mutex_);
+    pair_count = static_cast<int64_t>(flash_pairs_.size());
+    if (pair_count == last_pair_count_ && pending_pairs_.empty()) return false;
+    for (size_t i = 0; i < flash_features_.size(); ++i) {
+      index_of.emplace(i, static_cast<int>(i));
+      name_of.emplace(i, flash_features_[i].name);
+    }
+    for (const auto& [id, pair] : flash_pairs_) pairs.push_back({id, pair.count});
+  } else {
+    if (!OpenDatabase() || !Query(database_, "SELECT COUNT(*) FROM two_view_geometries",
+             [&](sqlite3_stmt* s) { pair_count = sqlite3_column_int64(s, 0); }) ||
+        (pair_count == last_pair_count_ && pending_pairs_.empty())) return false;
+    Query(database_, "SELECT image_id, name FROM images ORDER BY name", [&](sqlite3_stmt* s) {
+      const int64_t id = sqlite3_column_int64(s, 0);
+      index_of.emplace(id, static_cast<int>(index_of.size()));
+      name_of.emplace(id, reinterpret_cast<const char*>(sqlite3_column_text(s, 1)));
+    });
+    Query(database_, "SELECT pair_id, rows FROM two_view_geometries", [&](sqlite3_stmt* s) {
+      pairs.push_back({sqlite3_column_int64(s, 0), sqlite3_column_int(s, 1)});
+    });
+  }
   const int n = static_cast<int>(index_of.size());
   if (n < 2) return false;
   std::vector<int> inliers(static_cast<size_t>(n) * n, -1);  // -1: not verified yet
@@ -480,13 +561,10 @@ bool LivePreview::RenderMatching() {
   int max_inliers = 1;
   std::vector<int> geometry_inliers;
   std::vector<MatchedPair> fresh_pairs;
-  constexpr int64_t kMaxImageId = 2147483647;
-  Query(database_, "SELECT pair_id, rows FROM two_view_geometries", [&](sqlite3_stmt* s) {
-    const int64_t pair_id = sqlite3_column_int64(s, 0);
+  for (const auto& [pair_id, count] : pairs) {
     const int64_t id2 = pair_id % kMaxImageId, id1 = (pair_id - id2) / kMaxImageId;
     const auto a = index_of.find(id1), b = index_of.find(id2);
-    if (a == index_of.end() || b == index_of.end()) return;
-    const int count = sqlite3_column_int(s, 1);
+    if (a == index_of.end() || b == index_of.end()) continue;
     inliers[static_cast<size_t>(a->second) * n + b->second] = count;
     inliers[static_cast<size_t>(b->second) * n + a->second] = count;
     ++verified;
@@ -495,7 +573,7 @@ bool LivePreview::RenderMatching() {
       max_inliers = std::max(max_inliers, count);
       if (seen_pairs_.insert(pair_id).second) fresh_pairs.push_back({pair_id, count});
     }
-  });
+  }
   last_pair_count_ = pair_count;
   if (!fresh_pairs.empty()) {
     std::sort(fresh_pairs.begin(), fresh_pairs.end(),
@@ -584,10 +662,19 @@ bool LivePreview::RenderMatching() {
         blit(*bottom, bottom_x, bottom_y);
 
         int cols1 = 0, cols2 = 0;
-        const std::vector<float> keypoints1 = ReadKeypoints(database_, id1, &cols1);
-        const std::vector<float> keypoints2 = ReadKeypoints(database_, id2, &cols2);
-        const std::vector<uint32_t> matches =
-            ReadInlierMatches(database_, shown_pair_.pair_id);
+        std::vector<float> keypoints1, keypoints2;
+        std::vector<uint32_t> matches;
+        if (database_path_.empty()) {
+          std::lock_guard<std::mutex> lock(flash_mutex_);
+          cols1 = cols2 = 4;
+          keypoints1 = flash_features_.at(id1).xyso;
+          keypoints2 = flash_features_.at(id2).xyso;
+          matches = flash_pairs_.at(shown_pair_.pair_id).lines;
+        } else {
+          keypoints1 = ReadKeypoints(database_, id1, &cols1);
+          keypoints2 = ReadKeypoints(database_, id2, &cols2);
+          matches = ReadInlierMatches(database_, shown_pair_.pair_id);
+        }
         const size_t match_count = matches.size() / 2;
         const size_t step = (match_count + kMaxMatchLines - 1) / kMaxMatchLines;
         for (size_t m = 0; step > 0 && m < match_count; m += step) {
@@ -629,7 +716,8 @@ bool LivePreview::RenderMatching() {
   const size_t expected = expected_pairs_.load();
   ProgressBar(canvas, expected > 0 ? static_cast<double>(verified) / expected : 0.0);
   std::ostringstream caption;
-  caption << (exhaustive_ ? "Brute-force matching " : "Sequential matching ")
+  caption << (database_path_.empty() ? "FlashSfM matching " :
+              exhaustive_ ? "Brute-force matching " : "Sequential matching ")
           << WithThousands(verified);
   if (expected > 0) caption << "/" << WithThousands(expected);
   caption << " pairs";
@@ -653,7 +741,8 @@ bool LivePreview::RenderMapping(bool final_frame) {
     std::lock_guard<std::mutex> lock(model_mutex_);
     snapshot = model_;
   }
-  const std::string mapper = global_mapper_ ? "Global SfM " : "Incremental SfM ";
+  const std::string mapper = database_path_.empty() ? "FlashSfM Vulkan " :
+                             global_mapper_ ? "Global SfM " : "Incremental SfM ";
   if (!snapshot || (snapshot->points.empty() && snapshot->cameras.empty())) {
     // No model yet: keep the last picture, but name the mapper.
     if (canvas_.empty() || caption_.rfind(mapper, 0) == 0) return false;

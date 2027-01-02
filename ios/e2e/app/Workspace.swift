@@ -86,6 +86,7 @@ struct Workspace: View {
 
     private var welcome: some View {
         let sfm = session.sfmConfig
+        let flash = sfm["backend"] as? String == "flashsfm"
         let mapper = sfm["mapper"] as? String == "global" ? "Global"
             : sfm["matching"] as? String == "exhaustive" ? "All pairs" : "Sequential"
         let steps = session.optimizationConfig["iterations"] as? Int ?? 0
@@ -111,7 +112,11 @@ struct Workspace: View {
             HStack(spacing: 0) {
                 summary("Frames", String(session.frameTargetCount))
                 Divider()
-                summary("SfM", mapper)
+                if flash {
+                    summary("FlashSfM", sfm["preset"] as? String == "fine" ? "Fine" : "Fastest")
+                } else {
+                    summary("SfM", mapper)
+                }
                 Divider()
                 summary("Updates", steps.formatted())
             }

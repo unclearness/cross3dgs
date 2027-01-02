@@ -41,6 +41,13 @@ ports, which are licensed under the MIT License (Copyright (c) Microsoft
 Corporation), reproduced in [LICENSES/MIT-vcpkg.txt](LICENSES/MIT-vcpkg.txt). The libraries they build (CLAPACK, OpenBLAS, GKlib) keep their
 own licenses; OpenBLAS's is in `ports/android/openblas/LICENSE.txt`.
 
+The optional [FlashSfM Vulkan](https://github.com/unclearness/flashsfm-vulkan)
+submodule (`external/flashsfm-vulkan`) adapts the sparse reconstruction
+pipeline of [FlashSfM](https://github.com/harryzhangzhx/FlashSfM),
+Copyright 2026 Hao Xuan Zhang and Zhengbo Zou, under Apache License 2.0.
+See its [NOTICE](https://github.com/unclearness/flashsfm-vulkan/blob/9a6866c1f0223531b333e7b77a31f0f1f3acf795/NOTICE)
+and [LICENSE](https://github.com/unclearness/flashsfm-vulkan/blob/9a6866c1f0223531b333e7b77a31f0f1f3acf795/LICENSE).
+
 COLMAP is included as a git submodule (`external/colmap`, a fork) and is
 licensed under the new BSD license.
 

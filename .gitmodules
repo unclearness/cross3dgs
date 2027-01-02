@@ -5,3 +5,6 @@
 	path = external/colmap
 	url = https://github.com/unclearness/colmap.git
 	branch = mobile-4.2.1
+[submodule "external/flashsfm-vulkan"]
+	path = external/flashsfm-vulkan
+	url = https://github.com/unclearness/flashsfm-vulkan.git
