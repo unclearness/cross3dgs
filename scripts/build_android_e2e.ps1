@@ -1,7 +1,8 @@
-# Builds the :e2e capture-to-view APK with the shared CPU COLMAP SfM
+# Builds the :e2e capture-to-view APK with the shared SfM backends
 # (libs/cross3dgs_sfm via scripts/build_android_sfm.ps1) packaged in.
 param(
     [string]$VcpkgRoot = "",
+    [ValidateSet("AUTO", "ON", "OFF")][string]$FlashSfm = "AUTO",
     [switch]$SkipSfmBuild
 )
 
@@ -12,13 +13,17 @@ $jniRoot = Join-Path $sfmOut "jniLibs"
 $jniLibrary = Join-Path $jniRoot "arm64-v8a\libcross3dgs_sfm_jni.so"
 
 if (-not $SkipSfmBuild) {
-    $sfmArgs = @{ Out = $sfmOut }
+    $sfmArgs = @{ Out = $sfmOut; FlashSfm = $FlashSfm }
     if ($VcpkgRoot) { $sfmArgs.VcpkgRoot = $VcpkgRoot }
     & (Join-Path $PSScriptRoot "build_android_sfm.ps1") @sfmArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 if (-not (Test-Path -LiteralPath $jniLibrary -PathType Leaf)) {
     throw "SfM JNI library not found: $jniLibrary"
+}
+if ($SkipSfmBuild -and $FlashSfm -ne "AUTO" -and
+    (Get-Content -LiteralPath "$jniLibrary.sha256") -notcontains "flashsfm=$FlashSfm") {
+    throw "The packaged SfM library has a different backend selection. Rebuild without -SkipSfmBuild."
 }
 
 if (-not $env:JAVA_HOME) {

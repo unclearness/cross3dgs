@@ -55,24 +55,26 @@ object ProjectEvidence {
         "frame_candidates_per_target" to "2",
         "frame_max_decode_dimension" to "1920",
         "frame_jpeg_quality" to "92",
-        "sfm" to "${sfmConfig.mapper.name.lowercase()}_colmap_cpu_sift8192_" +
-            (if (sfmConfig.sharedIntrinsics) "single_camera" else "camera_per_image") + "_v2",
-        "sfm_colmap_version" to "4.2.1",
-        "sfm_feature_max_image_size" to "2400",
+        "sfm_backend" to sfmConfig.backend.name.lowercase(),
+        "sfm_mapper" to if (sfmConfig.flash) "global" else sfmConfig.mapper.name.lowercase(),
+        "sfm" to sfmConfig.algorithm,
+        "sfm_colmap_version" to if (sfmConfig.flash) "unused" else "4.2.1",
+        "sfm_feature_max_image_size" to if (sfmConfig.flash) "1600" else "2400",
         "sfm_max_sift_features" to "8192",
-        "sfm_pairing" to sfmConfig.effectiveMatching.pairing,
-        "sfm_exhaustive_block_size" to "20",
-        "sfm_sequential_overlap" to "15",
-        "sfm_init_min_num_inliers" to "50",
-        "sfm_position_priors" to "enabled_when_present",
-        "sfm_gravity_priors" to "recorded_not_full_6dof_initialization",
+        "sfm_pairing" to sfmConfig.pairingLabel,
+        "sfm_exhaustive_block_size" to if (sfmConfig.flash) "unused" else "20",
+        "sfm_sequential_overlap" to if (sfmConfig.flash) "unused" else "15",
+        "sfm_init_min_num_inliers" to if (sfmConfig.flash) "unused" else "50",
+        "sfm_position_priors" to if (sfmConfig.flash) "post_alignment" else "enabled_when_present",
+        "sfm_gravity_priors" to if (sfmConfig.flash) "preview_only" else
+            "recorded_not_full_6dof_initialization",
         // Display-only observer (read-only DB queries, reconstruction copies);
         // it shares the CPU with SfM, so it is recorded for timing.
         "sfm_live_preview" to
             if (sfmLivePreview) "library_rendered_max_4fps" else "disabled",
         // Worker threads "extraction,matching,mapping" (0 = one per core);
         // timing only, features do not depend on it.
-        "sfm_threads" to sfmThreads,
+        "sfm_threads" to if (sfmConfig.flash) "auto_host_pool" else sfmThreads,
         // CPUs the SfM workers may run on ("all" or e.g. "4-7"); timing only.
         "sfm_cpus" to sfmCpus,
         "optimizer_initialization" to "colmap_sparse_points",
@@ -91,7 +93,12 @@ object ProjectEvidence {
             optimizationConfig.gaussianCapacity.toString(),
         "optimizer_sh_degree" to optimizationConfig.shDegree.toString(),
         "optimizer_density_strategy" to optimizationConfig.densityStrategy,
-    ) + if (optimizationConfig.isInstant) mapOf(
+    ).apply {
+        if (sfmConfig.flash) {
+            put("sfm_preset", sfmConfig.flashPreset.name.lowercase())
+            put("sfm_match_features", sfmConfig.flashPreset.matchFeatures.toString())
+        }
+    } + if (optimizationConfig.isInstant) mapOf(
         "optimizer_preset" to "instantgs",
         "optimizer_precision" to "packed",
         "optimizer_pair_capacity" to OptimizationConfig.INSTANT_PAIR_CAPACITY.toString(),

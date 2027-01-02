@@ -1,6 +1,6 @@
-// CPU COLMAP sparse SfM shared by the Android and iOS capture-to-view apps.
+// Sparse SfM shared by the Android and iOS capture-to-view apps.
 //
-// Both platforms run the same SfM: faiss-index SIFT matching, 8192 features at
+// Both platforms default to COLMAP: faiss-index SIFT matching, 8192 features at
 // max image size 2400, relaxed incremental init, and position priors when
 // frame_priors.txt has them. The caller chooses the mapper (incremental or
 // global), the pairing and whether the images share one camera. The stages are
@@ -13,6 +13,10 @@
 
 #include "cross3dgs_sfm.h"
 #include "sfm_preview.h"
+
+#ifdef CROSS3DGS_SFM_HAS_FLASHSFM
+#include <flashsfm/flashsfm.h>
+#endif
 
 #if defined(__ANDROID__) || defined(__linux__)
 #include <sched.h>
@@ -278,7 +282,7 @@ bool RunStageThread(std::unique_ptr<colmap::Thread> thread) {
   return !g_cancel_requested;
 }
 
-int Run(const fs::path& image_path,
+int RunColmap(const fs::path& image_path,
         const fs::path& workspace,
         const std::string& priors_path,
         const std::string& camera_model,
@@ -572,7 +576,82 @@ int Run(const fs::path& image_path,
   return CROSS3DGS_SFM_OK;
 }
 
+#ifdef CROSS3DGS_SFM_HAS_FLASHSFM
+int RunFlash(const fs::path& images, const fs::path& workspace,
+             const std::string& priors_path, const std::string& camera_model,
+             int matching, bool shared, int preset) {
+  if (!camera_model.empty() && camera_model != "PINHOLE") {
+    LOG(ERROR) << "FlashSfM Vulkan supports PINHOLE only";
+    return CROSS3DGS_SFM_FAILED;
+  }
+  flashsfm::Options options;
+  options.features = 8192;
+  options.match_features = preset;
+  LOG(INFO) << "FlashSfM preset " << (preset == CROSS3DGS_SFM_PRESET_FINE ? "Fine" : "Fastest")
+            << ", matching up to " << options.match_features
+            << " features, weak links up to " << 2 * options.match_features;
+  options.images = images;
+  options.workspace = workspace;
+  options.priors = priors_path;
+  options.shared_intrinsics = shared;
+  options.seed = static_cast<uint32_t>(std::max(0, g_seed.load()));
+  switch (matching) {
+    case CROSS3DGS_SFM_MATCHING_AUTO: options.pairing = flashsfm::Pairing::Automatic; break;
+    case CROSS3DGS_SFM_MATCHING_SEQUENTIAL: options.pairing = flashsfm::Pairing::Sequential; break;
+    case CROSS3DGS_SFM_MATCHING_EXHAUSTIVE: options.pairing = flashsfm::Pairing::Exhaustive; break;
+    default:
+      LOG(ERROR) << "Unknown FlashSfM pairing " << matching;
+      return CROSS3DGS_SFM_FAILED;
+  }
+  // Vulkan manages its own queues. Report the automatic host pool separately.
+  g_actual_extraction = g_actual_matching = g_actual_mapping = 0;
+  flashsfm::Callbacks callbacks;
+  callbacks.log = [](const std::string& message) { LOG(INFO) << message; };
+  callbacks.canceled = [] { return g_cancel_requested.load(); };
+  cross3dgs_sfm::PreviewTarget target;
+  {
+    std::lock_guard<std::mutex> lock(g_preview_mutex);
+    target = g_preview;
+  }
+  std::unique_ptr<cross3dgs_sfm::LivePreview> preview;
+  if (target.fn) {
+    std::unordered_map<std::string, FramePrior> priors;
+    PriorIntrinsics intrinsics;
+    if (!priors_path.empty()) ParsePriorsFile(priors_path, &priors, &intrinsics);
+    std::unordered_map<std::string, Eigen::Vector3d> gravity;
+    for (const auto& [name, prior] : priors)
+      if (prior.has_gravity) gravity.emplace(name, prior.gravity);
+    preview = std::make_unique<cross3dgs_sfm::LivePreview>(
+        target, images, fs::path{}, std::move(gravity));
+    preview->ObserveFlash(callbacks);
+  }
+  const auto result = flashsfm::reconstruct(options, callbacks);
+  g_actual_extraction = g_actual_matching = g_actual_mapping = result.host_workers;
+  switch (result.status) {
+    case flashsfm::Status::Success:
+      LOG(INFO) << "=== Done: FlashSfM Vulkan registered " << result.registered_images
+                << "/" << result.input_images << " images, " << result.points
+                << " points, mean error " << result.mean_error << " px ===";
+      return CROSS3DGS_SFM_OK;
+    case flashsfm::Status::Canceled: return CROSS3DGS_SFM_CANCELED;
+    case flashsfm::Status::NoModel:
+      LOG(ERROR) << result.message;
+      return CROSS3DGS_SFM_NO_MODEL;
+    default:
+      LOG(ERROR) << result.message;
+      return CROSS3DGS_SFM_FAILED;
+  }
+}
+#endif
+
 }  // namespace
+
+extern "C" int cross3dgs_sfm_has_backend(int backend) {
+#ifdef CROSS3DGS_SFM_HAS_FLASHSFM
+  if (backend == CROSS3DGS_SFM_BACKEND_FLASHSFM) return 1;
+#endif
+  return backend == CROSS3DGS_SFM_BACKEND_COLMAP;
+}
 
 extern "C" int cross3dgs_sfm_run(const char* image_path,
                                  const char* workspace_path,
@@ -583,6 +662,47 @@ extern "C" int cross3dgs_sfm_run(const char* image_path,
                                  int single_camera,
                                  cross3dgs_sfm_log_fn log,
                                  void* log_user_data) {
+  return cross3dgs_sfm_run_backend(CROSS3DGS_SFM_BACKEND_COLMAP, image_path,
+                                  workspace_path, priors_path, camera_model,
+                                  use_global, matching, single_camera, log, log_user_data);
+}
+
+extern "C" int cross3dgs_sfm_run_backend(int backend,
+                                         const char* image_path,
+                                         const char* workspace_path,
+                                         const char* priors_path,
+                                         const char* camera_model,
+                                         int use_global,
+                                         int matching,
+                                         int single_camera,
+                                         cross3dgs_sfm_log_fn log,
+                                         void* log_user_data) {
+  return cross3dgs_sfm_run_with_preset(backend, CROSS3DGS_SFM_PRESET_FASTEST,
+                                      image_path, workspace_path, priors_path, camera_model,
+                                      use_global, matching, single_camera, log, log_user_data);
+}
+
+extern "C" int cross3dgs_sfm_run_with_preset(int backend,
+                                             int flashsfm_preset,
+                                             const char* image_path,
+                                             const char* workspace_path,
+                                             const char* priors_path,
+                                             const char* camera_model,
+                                             int use_global,
+                                             int matching,
+                                             int single_camera,
+                                             cross3dgs_sfm_log_fn log,
+                                             void* log_user_data) {
+  if (!cross3dgs_sfm_has_backend(backend)) {
+    if (log) log("Requested SfM backend is not included in this build", log_user_data);
+    return CROSS3DGS_SFM_FAILED;
+  }
+  if (backend == CROSS3DGS_SFM_BACKEND_FLASHSFM &&
+      flashsfm_preset != CROSS3DGS_SFM_PRESET_FASTEST &&
+      flashsfm_preset != CROSS3DGS_SFM_PRESET_FINE) {
+    if (log) log("Unknown FlashSfM preset", log_user_data);
+    return CROSS3DGS_SFM_FAILED;
+  }
   EnsureLoggingInitialized();
   {
     std::lock_guard<std::mutex> lock(g_log_mutex);
@@ -593,16 +713,23 @@ extern "C" int cross3dgs_sfm_run(const char* image_path,
   int result = CROSS3DGS_SFM_FAILED;
   try {
     const ScopedCpuMask cpu_mask;
-#if defined(__ANDROID__)
-    LOG(INFO) << "OpenBLAS: " << openblas_get_config()
-              << "; core " << openblas_get_corename()
-              << "; threads " << openblas_get_num_threads();
+#ifdef CROSS3DGS_SFM_HAS_FLASHSFM
+    if (backend == CROSS3DGS_SFM_BACKEND_FLASHSFM) {
+      result = RunFlash(image_path ? image_path : "", workspace_path ? workspace_path : "",
+                        priors_path ? priors_path : "", camera_model ? camera_model : "",
+                        matching, single_camera != 0, flashsfm_preset);
+    } else
 #endif
-    result = Run(image_path != nullptr ? image_path : "",
-                 workspace_path != nullptr ? workspace_path : "",
-                 priors_path != nullptr ? priors_path : "",
-                 camera_model != nullptr ? camera_model : "",
-                 use_global != 0, matching, single_camera != 0);
+    {
+#if defined(__ANDROID__)
+      LOG(INFO) << "OpenBLAS: " << openblas_get_config()
+                << "; core " << openblas_get_corename()
+                << "; threads " << openblas_get_num_threads();
+#endif
+      result = RunColmap(image_path ? image_path : "", workspace_path ? workspace_path : "",
+                         priors_path ? priors_path : "", camera_model ? camera_model : "",
+                         use_global != 0, matching, single_camera != 0);
+    }
   } catch (const std::exception& e) {
     LOG(ERROR) << "Reconstruction failed: " << e.what();
     result = CROSS3DGS_SFM_FAILED;

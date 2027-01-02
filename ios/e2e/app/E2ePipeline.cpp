@@ -218,6 +218,38 @@ std::optional<double> ColmapMeanReprojectionError(
     return error_sum / static_cast<double>(count);
 }
 
+uint32_t InstantCapacityForCapture(uint32_t width, uint32_t height,
+                                   uint32_t registered, uint32_t requested,
+                                   uint32_t pairs, uint64_t available) {
+    if (width == 0 || height == 0 || registered < 2 || width > 65535 || height > 65535)
+        return 0;
+    // InstantGS on Apple GPUs uses the scalar rasterizer. Reserve both
+    // parameter banks, four-view splats and gradients, probes and scans.
+    constexpr uint64_t per_gaussian = 576 + 320 + 324 + 36;
+    const uint64_t pixels = uint64_t(width) * height;
+    const uint64_t tiles = uint64_t((width + 15) / 16) * ((height + 7) / 8);
+    // The standard schedule samples four views every 20 steps through
+    // step 600. Each distinct view at each scale owns a float map on both
+    // the host and the GPU during setup. One in eight photos is held out.
+    const uint32_t views = registered - (registered + 7) / 8;
+    const uint64_t half = uint64_t((width + 1) / 2) * ((height + 1) / 2);
+    const uint64_t quarter = uint64_t((width + 3) / 4) * ((height + 3) / 4);
+    const uint64_t maps = 8 * (quarter * std::min(76u, views) +
+                               half * std::min(40u, views) + pixels * std::min(4u, views));
+    // Full-resolution render/gradient/pixel state, streamed targets,
+    // tile checkpoints and sort storage. Keep headroom for Vulkan staging,
+    // compiler, preview and export allocations beyond these buffers.
+    const uint64_t fixed = 4 * (32 * pixels + 4 * (pixels + half + quarter) +
+                                1040 * tiles) + maps + 9ull * pairs + (192ull << 20);
+    const auto fit = [&](uint64_t bytes) -> uint64_t {
+        return available > bytes ? ((available - bytes) / per_gaussian) & ~255ull : 0;
+    };
+    uint64_t limit = std::min<uint64_t>(requested, fit(fixed));
+    // The sorter can borrow four inactive 64-byte rows only if they fit.
+    if (16 * limit < pairs) limit = std::min(limit, fit(fixed + 16ull * pairs));
+    return limit < 10000 ? 0 : static_cast<uint32_t>(limit);
+}
+
 std::string Sha256File(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::runtime_error("cannot open " + path.string());

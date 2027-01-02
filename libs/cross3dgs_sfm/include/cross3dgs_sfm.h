@@ -1,4 +1,4 @@
-// C interface to the CPU COLMAP sparse SfM shared by the Android and iOS
+// C interface to the sparse SfM backends shared by the Android and iOS
 // capture-to-view apps. iOS calls it directly; Android goes through the thin
 // JNI wrapper in jni/cross3dgs_sfm_jni.cc. See src/cross3dgs_sfm.cc.
 #ifndef CROSS3DGS_SFM_H
@@ -18,6 +18,22 @@ enum {
     CROSS3DGS_SFM_CANCELED = 3,
 };
 
+enum {
+    CROSS3DGS_SFM_BACKEND_COLMAP = 0,
+    CROSS3DGS_SFM_BACKEND_FLASHSFM = 1,
+};
+
+// FlashSfM matching presets. Values are the initial per-image match limits.
+// Both extract up to 8192 features. Weak links use twice the initial limit.
+enum {
+    CROSS3DGS_SFM_PRESET_FASTEST = 2048,
+    CROSS3DGS_SFM_PRESET_FINE = 4096,
+};
+
+// Whether this build includes a backend. Runtime Vulkan errors are reported
+// by cross3dgs_sfm_run_backend, with no implicit fallback to COLMAP.
+int cross3dgs_sfm_has_backend(int backend);
+
 // Which image pairs are matched.
 enum {
     // Each image with the ones 1, 2, 4, 8, ... places after it in name
@@ -25,11 +41,12 @@ enum {
     CROSS3DGS_SFM_MATCHING_SEQUENTIAL = 0,
     // Every pair (brute force); the time grows with the square of the count.
     CROSS3DGS_SFM_MATCHING_EXHAUSTIVE = 1,
-    // Exhaustive up to 100 images, sequential above.
+    // COLMAP uses exhaustive up to 100 images, sequential above. FlashSfM
+    // uses exhaustive up to 1000 pairs, then coarse voting and graph growth.
     CROSS3DGS_SFM_MATCHING_AUTO = 2,
 };
 
-// Runs feature extraction, matching and mapping on the JPEGs in image_path and
+// Original API, always selects COLMAP. Runs on the JPEGs in image_path and
 // writes workspace/database.db plus workspace/sparse/<n>/. priors_path may be
 // NULL or empty; otherwise it is the frame_priors.txt written by frame
 // extraction, whose intrinsics and per-frame priors are each optional.
@@ -48,6 +65,33 @@ int cross3dgs_sfm_run(const char* image_path,
                       int single_camera,
                       cross3dgs_sfm_log_fn log,
                       void* log_user_data);
+
+// Explicit per-run selection. FlashSfM writes workspace/sparse/0 in the same
+// PINHOLE binary format, without a database. It uses a global pose graph
+// regardless of use_global. This entry point keeps the Fastest preset.
+int cross3dgs_sfm_run_backend(int backend,
+                              const char* image_path,
+                              const char* workspace_path,
+                              const char* priors_path,
+                              const char* camera_model,
+                              int use_global,
+                              int matching,
+                              int single_camera,
+                              cross3dgs_sfm_log_fn log,
+                              void* log_user_data);
+
+// Choose a FlashSfM preset per reconstruction. COLMAP ignores this setting.
+int cross3dgs_sfm_run_with_preset(int backend,
+                                  int flashsfm_preset,
+                                  const char* image_path,
+                                  const char* workspace_path,
+                                  const char* priors_path,
+                                  const char* camera_model,
+                                  int use_global,
+                                  int matching,
+                                  int single_camera,
+                                  cross3dgs_sfm_log_fn log,
+                                  void* log_user_data);
 
 // The 35 mm equivalent focal length an MP4/MOV file records in its metadata
 // (iPhones do), or 0 when it records none. The focal length in pixels is
@@ -83,7 +127,7 @@ void cross3dgs_sfm_set_cpu_mask(unsigned long long mask);
 // both apps show the same picture: the latest image with its SIFT keypoints,
 // the pair matrix filling in during matching, and the growing sparse model
 // (points and camera frusta, turning about gravity) during mapping. Frames are
-// rendered from read-only database queries and copies of the reconstruction
+// rendered from read-only database queries or FlashSfM callbacks and model copies
 // on a separate library thread, so they never change the SfM result.
 
 enum {

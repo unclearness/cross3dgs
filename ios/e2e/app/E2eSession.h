@@ -29,6 +29,7 @@ NS_SWIFT_UI_ACTOR
 - (void)resizeSurface;
 
 @property(nonatomic, readonly) BOOL instantAvailable;
+@property(nonatomic, readonly) BOOL flashAvailable;
 @property(nonatomic, readonly) NSString* preset;
 @property(nonatomic, readonly) NSInteger frameTargetCount;
 @property(nonatomic, readonly) NSDictionary<NSString*, id>* optimizationConfig;

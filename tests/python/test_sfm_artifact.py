@@ -17,6 +17,7 @@ class SfmArtifactTest(unittest.TestCase):
         self.script.parent.mkdir()
         shutil.copyfile(Path(__file__).resolve().parents[2] / "scripts/sfm_artifact.cmake",
                         self.script)
+        self.write("build/flashsfm-enabled.txt", b"OFF\n")
         for path in ("scripts/build_android_sfm.ps1", "scripts/build_ios_sfm.sh",
                      "libs/cross3dgs_sfm/CMakeLists.txt", "libs/cross3dgs_sfm/vcpkg.json",
                      "libs/cross3dgs_sfm/vcpkg-configuration.json",
@@ -35,6 +36,7 @@ class SfmArtifactTest(unittest.TestCase):
     def check(self, platform, library, *, record=False, valid=True):
         result = subprocess.run(["cmake", f"-DSFM_PLATFORM={platform}",
                                  f"-DSFM_LIBRARY={library}",
+                                 f"-DSFM_BUILD={self.root / 'build'}",
                                  f"-DSFM_RECORD={'ON' if record else 'OFF'}",
                                  "-P", self.script], capture_output=True, text=True)
         self.assertEqual(result.returncode == 0, valid, result.stderr)
@@ -63,6 +65,24 @@ class SfmArtifactTest(unittest.TestCase):
         self.check("ios", library)
         self.write(template, b"changed\n")
         self.check("ios", library, valid=False)
+
+    def test_optional_flashsfm_sources(self):
+        for platform in ("android", "ios"):
+            with self.subTest(platform=platform):
+                library = self.write(f"{platform} build/library")
+                shader = "external/flashsfm-vulkan/shaders/match.comp"
+                self.write("external/flashsfm-vulkan/CMakeLists.txt")
+                self.write("build/flashsfm-enabled.txt", b"OFF\n")
+                self.check(platform, library, record=True)
+                self.write(shader)
+                self.check(platform, library)
+                self.write("build/flashsfm-enabled.txt", b"ON\n")
+                self.check(platform, library, record=True)
+                self.check(platform, library)
+                self.write(shader, b"changed")
+                self.check(platform, library, valid=False)
+                self.write(shader)
+                self.check(platform, library)
 
     def test_binary_and_sources(self):
         for platform in ("android", "ios"):

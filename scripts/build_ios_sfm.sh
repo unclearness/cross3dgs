@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds libcross3dgs_sfm.a: the CPU COLMAP sparse SfM shared with Android
+# Builds libcross3dgs_sfm.a: COLMAP and optional FlashSfM Vulkan shared with Android
 # (libs/cross3dgs_sfm, COLMAP fork in external/colmap) and every static
 # dependency, merged into one arm64 iOS archive for the capture-to-view app
 # (ios/CMakeLists.txt, -DCROSS_3DGS_IOS_SFM_LIBRARY=<out>/libcross3dgs_sfm.a).
@@ -21,11 +21,13 @@ repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 vcpkg_root="${VCPKG_ROOT:-}"
 out="${repo_root}/build-ios-sfm"
 llvm_version="19.1.7"
+flashsfm="AUTO"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --vcpkg-root) vcpkg_root="$2"; shift 2 ;;
         --out) out="$2"; shift 2 ;;
+        --flashsfm) flashsfm="$2"; shift 2 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -36,6 +38,13 @@ done
 mkdir -p "${out}"
 out="$(cd "${out}" && pwd)"
 sfm_source="${repo_root}/libs/cross3dgs_sfm"
+
+# Match the app's automatic LunarG SDK discovery for glslc and Vulkan headers.
+if [[ -z "${VULKAN_SDK:-}" ]]; then
+    for sdk in "${HOME}"/VulkanSDK/*/macOS; do
+        if [[ -x "${sdk}/bin/glslc" ]]; then export VULKAN_SDK="${sdk}"; fi
+    done
+fi
 
 # 1. libomp (static, arm64 iOS).
 omp_prefix="${out}/omp"
@@ -61,6 +70,7 @@ fi
 # 2+3. vcpkg dependencies are installed by the manifest-mode configure.
 omp_flags="-Xclang -fopenmp -I${omp_prefix}/include"
 cmake -S "${sfm_source}" -B "${out}/build" -G Ninja \
+    -DCROSS3DGS_SFM_FLASHSFM="${flashsfm}" \
     -DCMAKE_TOOLCHAIN_FILE="${vcpkg_root}/scripts/buildsystems/vcpkg.cmake" \
     -DVCPKG_TARGET_TRIPLET=arm64-ios-cross3dgs \
     -DVCPKG_OVERLAY_TRIPLETS="${sfm_source}/triplets" \
@@ -79,7 +89,13 @@ cmake --build "${out}/build" --target cross3dgs_sfm
 # PoseLib/faiss, the bridge), every vcpkg dependency, and libomp. Archive
 # members are pulled into the app only when referenced.
 archives=()
-while IFS= read -r archive; do archives+=("${archive}"); done < <(
+with_flashsfm="$(cat "${out}/build/flashsfm-enabled.txt")"
+while IFS= read -r archive; do
+    if [[ "$with_flashsfm" == OFF && "$archive" == "${out}/build/flashsfm-vulkan/"* ]]; then
+        continue
+    fi
+    archives+=("$archive")
+done < <(
     { find "${out}/build" -name '*.a' -type f
       find "${out}/vcpkg_installed/arm64-ios-cross3dgs/lib" -maxdepth 1 -name '*.a' -type f
       echo "${omp_prefix}/lib/libomp.a"; } | sort -u)
@@ -87,5 +103,6 @@ rm -f "${out}/libcross3dgs_sfm.a"
 xcrun libtool -static -no_warning_for_no_symbols -o "${out}/libcross3dgs_sfm.a" "${archives[@]}" 2>/dev/null
 cp "${sfm_source}/include/cross3dgs_sfm.h" "${out}/cross3dgs_sfm.h"
 cmake -DSFM_PLATFORM=ios -DSFM_LIBRARY="${out}/libcross3dgs_sfm.a" -DSFM_RECORD=ON \
+    -DSFM_BUILD="${out}/build" \
     -P "${repo_root}/scripts/sfm_artifact.cmake"
 echo "merged ${#archives[@]} archives -> ${out}/libcross3dgs_sfm.a ($(du -h "${out}/libcross3dgs_sfm.a" | cut -f1))"

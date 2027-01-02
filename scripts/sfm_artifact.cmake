@@ -6,6 +6,7 @@ cmake_minimum_required(VERSION 3.28)
 get_filename_component(root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 set(sfm "${root}/libs/cross3dgs_sfm")
 set(colmap "${root}/external/colmap")
+set(flashsfm "${root}/external/flashsfm-vulkan")
 if(SFM_PLATFORM STREQUAL "android")
     set(builder "scripts/build_android_sfm.ps1")
     set(bridge "${sfm}/jni/*"
@@ -24,6 +25,21 @@ if(NOT EXISTS "${colmap}/CMakeLists.txt")
     message(FATAL_ERROR "Missing COLMAP sources. Run git submodule update --init external/colmap")
 endif()
 
+# Match the source set to the actual compiled variant. A COLMAP-only
+# package can be used without initializing the optional Vulkan submodule.
+if(SFM_RECORD)
+    if(NOT EXISTS "${SFM_BUILD}/flashsfm-enabled.txt")
+        message(FATAL_ERROR "Missing SfM build configuration. Rebuild with ${builder}.")
+    endif()
+    file(STRINGS "${SFM_BUILD}/flashsfm-enabled.txt" with_flashsfm LIMIT_COUNT 1)
+else()
+    file(STRINGS "${receipt}" variant REGEX "^flashsfm=(ON|OFF)$")
+    string(REPLACE "flashsfm=" "" with_flashsfm "${variant}")
+endif()
+if(NOT with_flashsfm MATCHES "^(ON|OFF)$")
+    message(FATAL_ERROR "Missing SfM backend selection. Rebuild with ${builder}.")
+endif()
+
 # Use relative names and file contents, so identical checkouts can share a
 # build. Include uncommitted edits, and ignore unrelated changes in the app.
 file(GLOB_RECURSE inputs RELATIVE "${root}"
@@ -33,6 +49,14 @@ file(GLOB_RECURSE inputs RELATIVE "${root}"
 # COLMAP writes this file into the source tree at configure time. Its
 # version.cc.in template and the generating CMake script are both inputs.
 list(REMOVE_ITEM inputs "external/colmap/src/colmap/util/version.cc")
+if(with_flashsfm)
+    if(NOT EXISTS "${flashsfm}/CMakeLists.txt")
+        message(FATAL_ERROR "Run git submodule update --init external/flashsfm-vulkan")
+    endif()
+    file(GLOB_RECURSE flash_inputs RELATIVE "${root}"
+        "${flashsfm}/src/*" "${flashsfm}/include/*" "${flashsfm}/shaders/*")
+    list(APPEND inputs "external/flashsfm-vulkan/CMakeLists.txt" ${flash_inputs})
+endif()
 list(APPEND inputs "${builder}" "scripts/sfm_artifact.cmake"
     "libs/cross3dgs_sfm/CMakeLists.txt" "libs/cross3dgs_sfm/vcpkg.json"
     "libs/cross3dgs_sfm/vcpkg-configuration.json" "external/colmap/CMakeLists.txt")
@@ -46,7 +70,7 @@ foreach(input IN LISTS inputs)
 endforeach()
 string(SHA256 source_hash "${contents}")
 file(SHA256 "${SFM_LIBRARY}" library_hash)
-set(expected "${source_hash}\n${library_hash}\n")
+set(expected "${source_hash}\n${library_hash}\nflashsfm=${with_flashsfm}\n")
 if(SFM_RECORD)
     file(WRITE "${receipt}" "${expected}")
 else()

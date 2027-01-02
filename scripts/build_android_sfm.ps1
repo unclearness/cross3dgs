@@ -1,4 +1,4 @@
-# Builds libcross3dgs_sfm_jni.so: the shared CPU COLMAP sparse SfM
+# Builds libcross3dgs_sfm_jni.so: COLMAP and optional FlashSfM Vulkan
 # (libs/cross3dgs_sfm, COLMAP fork in external/colmap) plus its JNI wrapper,
 # for the Android :e2e app. Android counterpart of scripts/build_ios_sfm.sh.
 #
@@ -10,6 +10,7 @@
 param(
     [string]$VcpkgRoot = $env:VCPKG_ROOT,
     [string]$Out = "",
+    [ValidateSet("AUTO", "ON", "OFF")][string]$FlashSfm = "AUTO",
     [switch]$BlasSmoke,
     [ValidateSet("portable", "tuned")][string]$Blas = "tuned"
 )
@@ -62,6 +63,7 @@ $cmakeArgs = @(
     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
     "-DCMAKE_BUILD_TYPE=Release",
     "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+    "-DCROSS3DGS_SFM_FLASHSFM=$FlashSfm",
     "-DVCPKG_MANIFEST_FEATURES=$(if ($Blas -eq 'portable') { 'portable-blas' } else { '' })",
     "-DCROSS3DGS_SFM_BUILD_BLAS_SMOKE=$($BlasSmoke.IsPresent.ToString().ToUpperInvariant())",
     ("-DLAPACK_LIBRARIES=" + $vcpkgLib + "/liblapack.a;" + $vcpkgLib + "/libf2c.a"),
@@ -85,7 +87,7 @@ $so = Join-Path $jniDir "libcross3dgs_sfm_jni.so"
 Copy-Item -LiteralPath (Join-Path $buildDir "libcross3dgs_sfm_jni.so") -Destination $so -Force
 & (Join-Path $llvm "bin\llvm-strip.exe") $so
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& cmake -DSFM_PLATFORM=android "-DSFM_LIBRARY=$so" -DSFM_RECORD=ON `
+& cmake -DSFM_PLATFORM=android "-DSFM_LIBRARY=$so" "-DSFM_BUILD=$buildDir" -DSFM_RECORD=ON `
     -P (Join-Path $PSScriptRoot "sfm_artifact.cmake")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

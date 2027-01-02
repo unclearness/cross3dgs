@@ -67,6 +67,12 @@ std::vector<std::string> ColmapRegisteredImageNames(
 std::optional<double> ColmapMeanReprojectionError(
         const std::filesystem::path& points_bin);
 
+// Size the capture app's working buffers at the transition from SfM to
+// training. Zero means even a small run cannot fit the reported headroom.
+uint32_t InstantCapacityForCapture(uint32_t width, uint32_t height,
+                                   uint32_t registered, uint32_t requested,
+                                   uint32_t pairs, uint64_t available);
+
 // Lowercase hex SHA-256 of a file's bytes.
 std::string Sha256File(const std::filesystem::path& path);
 

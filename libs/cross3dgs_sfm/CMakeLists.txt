@@ -1,7 +1,7 @@
-# CPU COLMAP sparse SfM shared by the Android and iOS capture-to-view apps.
+# Sparse SfM shared by the Android and iOS capture-to-view apps.
 #
-# One SfM implementation (src/cross3dgs_sfm.cc, C API in
-# include/cross3dgs_sfm.h) built against the COLMAP fork in external/colmap.
+# COLMAP is always available. Also build FlashSfM if the optional submodule
+# is present, or require it explicitly with CROSS3DGS_SFM_FLASHSFM=ON.
 # This is a standalone project configured with the vcpkg toolchain and the
 # target platform's toolchain; it is not part of the desktop build.
 #   iOS:     scripts/build_ios_sfm.sh merges cross3dgs_sfm and every static
@@ -60,6 +60,28 @@ target_include_directories(cross3dgs_sfm
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE "${CROSS3DGS_SFM_COLMAP_SOURCE}/src")
 
+set(CROSS3DGS_SFM_FLASHSFM "AUTO" CACHE STRING "Build FlashSfM Vulkan (AUTO, ON or OFF)")
+set_property(CACHE CROSS3DGS_SFM_FLASHSFM PROPERTY STRINGS AUTO ON OFF)
+string(TOUPPER "${CROSS3DGS_SFM_FLASHSFM}" _flash_mode)
+if(NOT _flash_mode MATCHES "^(AUTO|ON|OFF)$")
+    message(FATAL_ERROR "CROSS3DGS_SFM_FLASHSFM must be AUTO, ON or OFF")
+endif()
+set(_flash_src "${CMAKE_CURRENT_SOURCE_DIR}/../../external/flashsfm-vulkan")
+if(_flash_mode STREQUAL "ON" AND NOT EXISTS "${_flash_src}/CMakeLists.txt")
+    message(FATAL_ERROR "Run git submodule update --init external/flashsfm-vulkan")
+endif()
+if(NOT _flash_mode STREQUAL "OFF" AND EXISTS "${_flash_src}/CMakeLists.txt")
+    add_subdirectory("${_flash_src}" flashsfm-vulkan EXCLUDE_FROM_ALL)
+    target_compile_definitions(cross3dgs_sfm PRIVATE CROSS3DGS_SFM_HAS_FLASHSFM=1)
+    target_link_libraries(cross3dgs_sfm PRIVATE flashsfm::vulkan)
+    message(STATUS "SfM backends: COLMAP and FlashSfM Vulkan")
+    set(_flash_built ON)
+else()
+    message(STATUS "SfM backend: COLMAP")
+    set(_flash_built OFF)
+endif()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/flashsfm-enabled.txt" "${_flash_built}\n")
+
 if(ANDROID)
     find_package(OpenBLAS CONFIG REQUIRED COMPONENTS serial)
     target_link_libraries(cross3dgs_sfm PRIVATE OpenBLAS::OpenBLAS)
@@ -67,6 +89,12 @@ if(ANDROID)
     target_link_libraries(cross3dgs_sfm_jni PRIVATE cross3dgs_sfm log)
     set_target_properties(cross3dgs_sfm_jni PROPERTIES
         LINK_FLAGS "-static-openmp -Wl,-z,max-page-size=16384")
+
+    add_executable(cross3dgs_sfm_backend_smoke EXCLUDE_FROM_ALL tests/backend_smoke.cc)
+    target_compile_features(cross3dgs_sfm_backend_smoke PRIVATE cxx_std_17)
+    target_include_directories(cross3dgs_sfm_backend_smoke PRIVATE include)
+    target_link_libraries(cross3dgs_sfm_backend_smoke PRIVATE cross3dgs_sfm_jni)
+    target_link_options(cross3dgs_sfm_backend_smoke PRIVATE "-Wl,-z,max-page-size=16384")
 
     option(CROSS3DGS_SFM_BUILD_BLAS_SMOKE
         "Build an on-device concurrent BLAS correctness smoke (no timings)" OFF)

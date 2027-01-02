@@ -112,9 +112,14 @@ NSMutableDictionary* E2eNewManifest(NSString* runId, NSString* preset,
                                     NSDictionary* optimizationConfig,
                                     NSDictionary* sfmConfig,
                                     NSDictionary* environment);
+// Only new captures prefer FlashSfM. Old manifests without a backend
+// keep their original COLMAP path.
+NSDictionary* E2eLaunchSfm(NSDictionary* _Nullable manifest, BOOL flashAvailable);
 // SfM choices of a run, as the manifest's sfm_config holds them:
+//   backend           flashsfm | colmap
+//   preset            fastest | fine (FlashSfM only)
 //   mapper            incremental | global
-//   matching          sequential | exhaustive (incremental mapper only)
+//   matching          auto | sequential | exhaustive
 //   shared_intrinsics one camera for all frames (YES), or one per frame
 // config's values where valid, the defaults (incremental, sequential, shared)
 // elsewhere; nil config = defaults.

@@ -1,16 +1,16 @@
-# Cross3DGS capture-to-view iOS app
+# Cross3DGS Capture-to-View for iOS
 
 iOS counterpart of the Android `:e2e` module
 ([`android/E2E_README.md`](../../android/E2E_README.md)): capture a
-walk-around video with ARKit, extract sharp frames, run CPU COLMAP sparse SfM
-with the AR priors, optimize Gaussians with the Cross3DGS Vulkan trainer
+walk-around video with ARKit, extract sharp frames, run COLMAP or FlashSfM
+Vulkan, optimize Gaussians with the selected Vulkan trainer
 (MoltenVK), and inspect the result in a free-view orbit viewer — all on the
 phone.
 
 | Role | Target | Bundle ID |
 |---|---|---|
 | Training app | `cross3dgs_ios` | `org.unclearness.cross3dgs` |
-| Capture-to-view integration | `cross3dgs_e2e_ios` | `org.unclearness.cross3dgs.e2e` |
+| Cross3DGS Capture-to-View | `cross3dgs_e2e_ios` | `org.unclearness.cross3dgs.e2e` |
 
 These are the defaults; `-DCROSS_3DGS_IOS_BUNDLE_ID=<id>` sets the training
 app's id and the e2e app's `<id>.e2e`, for example when a free personal team
@@ -52,13 +52,16 @@ thermal state and battery.
 1. Build the SfM library (about 10 min for a first build on an M-series Mac).
 
    ```sh
-   git submodule update --init external/colmap
+   git submodule update --init external/colmap external/flashsfm-vulkan
    git clone https://github.com/microsoft/vcpkg <vcpkg root>
    <vcpkg root>/bootstrap-vcpkg.sh
    brew install pkgconf
-   scripts/build_ios_sfm.sh --vcpkg-root <vcpkg root> --out build-ios-sfm
+   scripts/build_ios_sfm.sh --vcpkg-root <vcpkg root> --out build-ios-sfm --flashsfm ON
    ```
 
+   Use `--flashsfm ON` to require both backends or `OFF` for COLMAP alone.
+   The default `AUTO` includes FlashSfM if its submodule is initialized.
+   The macOS Vulkan SDK supplies `glslc` and the app links MoltenVK.
    This builds libomp for iOS from the LLVM 19.1.7 OpenMP sources, the vcpkg
    dependencies for `arm64-ios-cross3dgs` (overlay triplet; overlay gklib port
    for iOS's missing `system()`; OpenColorIO's monitor query compiled out),
@@ -86,8 +89,14 @@ thermal state and battery.
 
 ## Use
 
-Tap the trainer name to set the frame count, SfM method, intrinsics and
-training options. Tap **Apply** to keep the changes or **Cancel** to discard them.
+Tap the trainer name and open **Structure from motion → Backend** to choose
+**FlashSfM Vulkan** (default when bundled) or **COLMAP**. FlashSfM uses a global pose
+graph and automatic pairing by default. It initializes from AR intrinsics
+when available and aligns the final reconstruction to AR positions.
+With FlashSfM selected, choose **Fastest** (default, up to 2,048 features
+per image for matching) or **Fine** (up to 4,096). Fine takes longer.
+This setting is saved per run and leaves training options unchanged.
+Tap **Apply** to keep the changes or **Cancel** to discard them.
 
 Tap **Capture** and **Start recording**, walk slowly around the subject,
 then tap **Stop recording**. The app extracts frames, runs SfM, trains and
@@ -145,13 +154,18 @@ SfM runs) for new runs; `pipeline_config.sfm_live_preview` records it.
 
 For an end-to-end replay, use **Run saved capture** or pass
 `-saved_capture <id>` and a fresh `-run_id`. The app extracts 60 frames by
-default and uses incremental mapping, sequential matching (297 pairs)
-and shared intrinsics. Use `-sfm_matching exhaustive` for all 1,770 pairs.
+default and uses shared intrinsics. Use `-sfm_backend colmap` for incremental
+mapping with sequential matching or `-sfm_matching exhaustive` for all 1,770 pairs.
 
 [InstantGS](../../docs/instantgs.md) is the default for new runs when
 built with `CROSS_3DGS_IOS_INSTANTGS=ON` (the default). It uses the
-registered pinhole cameras, 999 updates, a maximum of 2.4 million Gaussians
-and a batch pair capacity of 16,777,216. The settings sheet lets you
+registered pinhole cameras and 999 updates. New runs normally allocate
+space for 2.4 million Gaussians and 16,777,216 pairs. When iOS reports
+less than 4 GiB available to the process, the app starts with limits of
+2 million Gaussians and 8,388,608 pairs. Before starting training the app
+checks the registered image size, image count and current memory headroom.
+It reduces the Gaussian limit if needed and records the requested and
+effective capacities in the run's manifest. The settings sheet lets you
 change the update count and Gaussian capacity. The project records
 `optimization_config.trainer`. Projects without that field use Cross3DGS.
 Both trainers write `splat.ply` and `checkpoint.d3gs` for the same viewer.
@@ -163,8 +177,9 @@ For Cross3DGS, `-speed_mode quality|normal|fast` sets the mode (default
 `fast`, see [../../docs/speedup.md](../../docs/speedup.md)); the settings
 sheet has the same field, and `optimization_config.speed_mode` in the
 manifest records it.
-`-sfm_mapper incremental|global`,
-`-sfm_matching sequential|exhaustive` and
+`-sfm_backend colmap|flashsfm`, `-sfm_preset fastest|fine` (FlashSfM),
+`-sfm_mapper incremental|global` (COLMAP),
+`-sfm_matching auto|sequential|exhaustive` and
 `-shared_intrinsics YES|NO` set the SfM choices of the run, and
 `-import_video <path>` starts a run from a video file (Documents-relative
 or absolute).

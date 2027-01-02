@@ -1,7 +1,7 @@
 package org.unclearness.cross3dgs
 
 /**
- * Lazy bridge to libcross3dgs_sfm_jni.so: the shared CPU COLMAP SfM
+ * Lazy bridge to libcross3dgs_sfm_jni.so: the shared SfM backends
  * (libs/cross3dgs_sfm, the same code the iOS app links) behind a thin JNI
  * wrapper, built by scripts/build_android_sfm.ps1.
  */
@@ -10,11 +10,19 @@ object SfmNativeBridge {
         runCatching { System.loadLibrary("cross3dgs_sfm_jni") }
     }
 
-    /** Receives every COLMAP log line, on COLMAP worker threads. */
+    /** Receives log lines on SfM worker threads. */
     @Volatile
     var logListener: ((String) -> Unit)? = null
 
     fun isAvailable(): Boolean = loadResult.isSuccess
+
+    fun hasBackend(backend: SfmBackend): Boolean = isAvailable() &&
+        try {
+            nativeHasBackend(backend.nativeValue)
+        } catch (_: UnsatisfiedLinkError) {
+            // An APK packaged with a stale pre-selection JNI library.
+            false
+        }
 
     fun loadError(): String? = loadResult.exceptionOrNull()?.message
 
@@ -25,7 +33,12 @@ object SfmNativeBridge {
         config: SfmConfig,
     ): Int {
         loadResult.getOrThrow()
-        return nativeRun(
+        check(hasBackend(config.backend)) {
+            "${config.backend.label} is unavailable. Rebuild the SfM JNI library."
+        }
+        return nativeRunWithPreset(
+            config.backend.nativeValue,
+            config.flashPreset.matchFeatures,
             imagePath, workspacePath, priorsPath,
             config.mapper == SfmMapper.GLOBAL,
             config.effectiveMatching.nativeValue,
@@ -83,7 +96,11 @@ object SfmNativeBridge {
         previewListener?.invoke(PreviewFrame(rgba, width, height, stage, caption))
     }
 
-    private external fun nativeRun(
+    private external fun nativeHasBackend(backend: Int): Boolean
+
+    private external fun nativeRunWithPreset(
+        backend: Int,
+        flashPreset: Int,
         imagePath: String,
         workspacePath: String,
         priorsPath: String?,

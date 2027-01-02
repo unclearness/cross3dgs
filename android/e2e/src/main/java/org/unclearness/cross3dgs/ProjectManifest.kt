@@ -130,7 +130,26 @@ data class OptimizationConfig(
     }
 }
 
+/** CROSS3DGS_SFM_BACKEND_* in cross3dgs_sfm.h. */
+enum class SfmBackend(val nativeValue: Int, val label: String) {
+    COLMAP(0, "COLMAP"),
+    FLASHSFM(1, "FlashSfM Vulkan"),
+}
+
 enum class SfmMapper { INCREMENTAL, GLOBAL }
+
+/** CROSS3DGS_SFM_PRESET_* in cross3dgs_sfm.h. Independent of training. */
+enum class FlashSfmPreset(val label: String, val matchFeatures: Int) {
+    FASTEST("Fastest", 2048),
+    FINE("Fine", 4096);
+
+    companion object {
+        fun parse(value: String): FlashSfmPreset =
+            requireNotNull(entries.firstOrNull { it.name.equals(value, ignoreCase = true) }) {
+                "sfm_preset must be fastest or fine"
+            }
+    }
+}
 
 /** CROSS3DGS_SFM_MATCHING_* in cross3dgs_sfm.h. */
 enum class SfmMatching(val nativeValue: Int, val pairing: String) {
@@ -141,29 +160,60 @@ enum class SfmMatching(val nativeValue: Int, val pairing: String) {
 
 data class SfmConfig(
     val mapper: SfmMapper = SfmMapper.INCREMENTAL,
-    /** Choice for the incremental mapper; see [effectiveMatching]. */
+    /** Choice for incremental COLMAP and FlashSfM. */
     val matching: SfmMatching = SfmMatching.SEQUENTIAL,
     /** One set of camera intrinsics for all frames, or one per frame. */
     val sharedIntrinsics: Boolean = true,
+    val backend: SfmBackend = SfmBackend.COLMAP,
+    val flashPreset: FlashSfmPreset = FlashSfmPreset.FASTEST,
 ) {
-    // The global mapper needs a well connected view graph, so it does not
-    // offer the choice.
+    val flash: Boolean get() = backend == SfmBackend.FLASHSFM
+
+    // The global COLMAP mapper always uses its automatic pairing policy.
     val effectiveMatching: SfmMatching
-        get() = if (mapper == SfmMapper.GLOBAL) SfmMatching.AUTO else matching
+        get() = if (!flash && mapper == SfmMapper.GLOBAL) SfmMatching.AUTO else matching
+
+    val pairingLabel: String
+        get() = if (flash && matching == SfmMatching.AUTO) {
+            "exhaustive_le_1000_pairs_else_vote_and_grow"
+        } else effectiveMatching.pairing
+
+    val algorithm: String
+        get() = (if (flash) "flashsfm_vulkan_rootsift8192_" else
+            "${mapper.name.lowercase()}_colmap_cpu_sift8192_") +
+            (if (sharedIntrinsics) "single_camera" else "camera_per_image") +
+            (if (flash) "_v1" else "_v2")
+
+    fun withBackend(value: SfmBackend): SfmConfig {
+        if (value == backend) return this
+        return copy(
+            backend = value,
+            matching = if (value == SfmBackend.FLASHSFM) SfmMatching.AUTO else SfmMatching.SEQUENTIAL,
+        )
+    }
 
     fun summary(): String = buildString {
-        append(mapper.name.lowercase())
-        if (mapper == SfmMapper.INCREMENTAL) append(' ').append(matching.name.lowercase())
+        append(backend.label)
+        append(' ').append(if (flash) flashPreset.label else mapper.name.lowercase())
+        append(' ').append(effectiveMatching.name.lowercase())
         append(if (sharedIntrinsics) " shared-intrinsics" else " per-image-intrinsics")
     }
 
     fun toJson(): JSONObject = JSONObject().apply {
+        put("backend", backend.name.lowercase())
+        if (flash) put("preset", flashPreset.name.lowercase())
         put("mapper", mapper.name.lowercase())
         put("matching", matching.name.lowercase())
         put("shared_intrinsics", sharedIntrinsics)
     }
 
     companion object {
+        fun forNewCapture(flashAvailable: Boolean): SfmConfig =
+            if (flashAvailable) SfmConfig().withBackend(SfmBackend.FLASHSFM) else SfmConfig()
+
+        fun backendOf(name: String): SfmBackend? =
+            SfmBackend.entries.firstOrNull { it.name.equals(name, ignoreCase = true) }
+
         /** Null for an unknown name. */
         fun mapperOf(name: String): SfmMapper? =
             SfmMapper.entries.firstOrNull { it.name.equals(name, ignoreCase = true) }
@@ -171,12 +221,18 @@ data class SfmConfig(
         fun matchingOf(name: String): SfmMatching? =
             SfmMatching.entries.firstOrNull { it.name.equals(name, ignoreCase = true) }
 
-        // Manifests written before these modes hold none; a new run from them
-        // uses the defaults.
+        // Legacy runs were captured with COLMAP, even without a settings entry.
         fun fromJson(json: JSONObject?): SfmConfig {
-            val fallback = SfmConfig()
-            if (json == null) return fallback
+            if (json == null) return SfmConfig()
+            val backend = requireNotNull(backendOf(json.optString("backend", "colmap"))) {
+                "Unknown SfM backend in manifest"
+            }
+            val fallback = SfmConfig().withBackend(backend)
             return SfmConfig(
+                backend = backend,
+                flashPreset = if (fallback.flash) {
+                    FlashSfmPreset.parse(json.optString("preset", "fastest"))
+                } else fallback.flashPreset,
                 mapper = mapperOf(json.optString("mapper")) ?: fallback.mapper,
                 matching = matchingOf(json.optString("matching")) ?: fallback.matching,
                 sharedIntrinsics = json.optBoolean(

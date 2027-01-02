@@ -4,6 +4,8 @@ import SwiftUI
 struct TrainingDraft {
     var preset: String
     var frames: String
+    var backend: String
+    var flashPreset: String
     var mapper: String
     var matching: String
     var shared: Bool
@@ -20,6 +22,8 @@ struct TrainingDraft {
     init(preset: String, frames: Int, sfm: [String: Any], options: [String: Any]) {
         self.preset = preset
         self.frames = String(frames)
+        backend = sfm["backend"] as? String ?? "colmap"
+        flashPreset = sfm["preset"] as? String ?? "fastest"
         mapper = sfm["mapper"] as? String ?? "incremental"
         matching = sfm["matching"] as? String ?? "sequential"
         shared = sfm["shared_intrinsics"] as? Bool ?? true
@@ -32,7 +36,8 @@ struct TrainingDraft {
     }
 
     var sfm: [String: Any] {
-        ["mapper": mapper, "matching": matching, "shared_intrinsics": shared]
+        ["backend": backend, "preset": flashPreset, "mapper": mapper,
+         "matching": matching, "shared_intrinsics": shared]
     }
 
     var validationError: String? {
@@ -90,12 +95,33 @@ struct SettingsSheet: View {
                     number("Frames", value: $draft.frames)
                 }
                 Section("Structure from motion") {
-                    Picker("Mapper", selection: $draft.mapper) {
-                        Text("Incremental").tag("incremental")
-                        Text("Global").tag("global")
+                    Picker("Backend", selection: Binding(get: { draft.backend }, set: { value in
+                        if value != draft.backend {
+                            draft.backend = value
+                            draft.matching = value == "flashsfm" ? "auto" : "sequential"
+                        }
+                    })) {
+                        Text("COLMAP").tag("colmap")
+                        if session.flashAvailable || draft.backend == "flashsfm" {
+                            Text(session.flashAvailable ? "FlashSfM Vulkan" : "FlashSfM unavailable")
+                                .tag("flashsfm")
+                        }
                     }
-                    if draft.mapper == "incremental" {
+                    if draft.backend == "flashsfm" {
+                        Picker("FlashSfM preset", selection: $draft.flashPreset) {
+                            Text("Fastest").tag("fastest")
+                            Text("Fine").tag("fine")
+                        }
+                        .pickerStyle(.segmented)
+                    } else {
+                        Picker("Mapper", selection: $draft.mapper) {
+                            Text("Incremental").tag("incremental")
+                            Text("Global").tag("global")
+                        }
+                    }
+                    if draft.backend == "flashsfm" || draft.mapper == "incremental" {
                         Picker("Matching", selection: $draft.matching) {
+                            Text("Auto").tag("auto")
                             Text("Sequential").tag("sequential")
                             Text("Brute force").tag("exhaustive")
                         }
